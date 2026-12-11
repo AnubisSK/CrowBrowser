@@ -1,31 +1,31 @@
 use crate::{
-    adblock, cert, default_browser, download, gamepad,
+    adblock,
+    backend::{TabViewSpec, UiViewSpec, WebViewBackend},
+    cert, default_browser, download, gamepad,
     pages::{
         self, GAMEPAD_URL, INTERNAL_BASE, MAX_BLOCKED_HOSTS, SHIELDS_URL, ShieldStats, crash_page,
         game_page, gamepad_diag_js, internal_address, internal_page, interstitial, is_internal,
         to_url,
     },
-    protocol::{AppEvent, Container, SaveFollowUp, UiOrigin},
+    protocol::{AppEvent, Container, SaveFollowUp, TlsState, UiOrigin, ViewId},
     settings::{self, ENGINES, Settings},
     update,
     vault::{self, Bookmark, CookieRec, Download, HistoryEntry, MAX_HISTORY, Vault, VaultData},
-    wk,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     fmt::Write as _,
     path::Path,
-    rc::Rc,
     time::{Duration, Instant},
 };
 use tao::{
     event_loop::EventLoopProxy,
     window::{Fullscreen, Theme, Window},
 };
-use wry::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, RGBA, Rect, WebView, dpi};
+use wry::{RGBA, Rect, dpi};
 use zeroize::Zeroize;
 
 const TABS_H: f64 = 36.0;
@@ -114,162 +114,6 @@ const FAV_JS: &str = r#"(function () {
   next();
 })()"#;
 
-thread_local! {
-    /// Popup webviews created inside WebKit's callback, waiting to be adopted as tabs.
-    static PENDING: RefCell<Vec<(u32, WebView)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Everything a tab's WebKit callbacks need; cheap to clone into closures.
-#[derive(Clone)]
-struct TabCtx {
-    window: Rc<Window>,
-    proxy: EventLoopProxy<AppEvent>,
-    next_id: Rc<Cell<u32>>,
-    /// Global ad-block switch, for popups created inside WebKit callbacks.
-    adblock: Rc<Cell<bool>>,
-    /// UI language, baked into every UI view (also before unlock, see `settings::stored_language`).
-    lang: Rc<RefCell<String>>,
-    /// Page-world shim for views built from now on (`adblock::defuser` with current settings).
-    page_js: Rc<RefCell<String>>,
-    /// Random per-session name of the shim's gamepad event (pages cannot listen for it).
-    pad_event: Rc<str>,
-}
-
-impl TabCtx {
-    fn next(&self) -> u32 {
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
-        id
-    }
-
-    fn send(&self, e: AppEvent) {
-        let _ = self.proxy.send_event(e);
-    }
-
-    /// Creates a tab view. Content rules (`blocking`) and certificate-failure reporting are
-    /// attached before the first navigation starts, so no request leaves unfiltered.
-    fn build(
-        &self,
-        id: u32,
-        url: Option<&str>,
-        config: wk::Config,
-        rect: Rect,
-        blocking: bool,
-    ) -> wry::Result<WebView> {
-        let (p1, p2) = (self.proxy.clone(), self.proxy.clone());
-        let ctx = self.clone();
-        #[cfg_attr(target_os = "linux", allow(unused_mut))]
-        let mut b = wk::builder(config, self.page_js.borrow().clone())
-            .with_background_color(bg_of(&self.window))
-            .with_on_page_load_handler(move |ev, url| {
-                let started = matches!(ev, PageLoadEvent::Started);
-                let _ = p1.send_event(AppEvent::PageLoad {
-                    tab: id,
-                    started,
-                    url,
-                });
-            })
-            .with_document_title_changed_handler(move |title| {
-                let _ = p2.send_event(AppEvent::Title { tab: id, title });
-            })
-            .with_new_window_req_handler(move |url, features| ctx.popup(id, url, features));
-        // Linux: downloads are watched once on the shared context (wk::watch_downloads).
-        #[cfg(target_os = "macos")]
-        {
-            let (p3, p4) = (self.proxy.clone(), self.proxy.clone());
-            b = b
-                .with_download_started_handler(move |url, path| {
-                    // WebKit's suggested name goes through the same sanitizing as on Linux.
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let name = download::sanitize(&name);
-                    if wk::take_approved(&url) {
-                        if let Some(dir) = path.parent().map(Path::to_path_buf) {
-                            *path = download::unique_path(&dir, &name);
-                        }
-                        let _ = p3.send_event(AppEvent::DownloadStarted {
-                            url,
-                            path: path.clone(),
-                        });
-                        return true;
-                    }
-                    // No drive-by downloads: cancel, ask the user, retry on approval.
-                    let _ = p3.send_event(AppEvent::DownloadAsk {
-                        key: 0,
-                        tab: Some(id),
-                        url,
-                        name,
-                    });
-                    false
-                })
-                .with_download_completed_handler(move |url, _, ok| {
-                    let _ = p4.send_event(AppEvent::DownloadDone { url, ok });
-                });
-        }
-        let view = wk::attach(b, rect, &self.window)?;
-        wk::set_rules(&view, blocking);
-        wk::watch(&view, id);
-        wk::add_isolated_script(&view, &PAGE_LISTEN_JS.replace("/*EVENT*/''", &js(&self.pad_event)));
-        if let Some(url) = url {
-            view.load_url(url)?;
-        }
-        Ok(view)
-    }
-
-    /// window.open / target=_blank: a real WKWebView keeping `window.opener`
-    /// (required by OAuth login popups), adopted as a new tab.
-    fn popup(&self, opener: u32, url: String, features: NewWindowFeatures) -> NewWindowResponse {
-        let id = self.next();
-        let rect = content_rect(&self.window, TABS_H + NAV_H);
-        // Rules go on before WebKit navigates the popup (adoption as a tab happens later).
-        if let Ok(view) = self.build(
-            id,
-            None,
-            wk::popup_config(features),
-            rect,
-            self.adblock.get(),
-        ) {
-            let response = wk::popup_response(&view);
-            PENDING.with(|p| p.borrow_mut().push((id, view)));
-            self.send(AppEvent::AdoptTab { id, opener });
-            response
-        } else {
-            self.send(AppEvent::NewTab(url));
-            NewWindowResponse::Deny
-        }
-    }
-
-    /// Internal UI with `window.ipc`. Strict CSP: no network, no external scripts/styles/frames;
-    /// only its own inline code. Tab views never get an IPC handler, so wry never injects
-    /// `window.ipc` there (popups inherit the opener tab's configuration, also without IPC).
-    /// The view never leaves its own document (`with_html` loads as `about:blank`): any other
-    /// navigation is refused, so `window.ipc` can never reach web content.
-    fn ui_view(&self, origin: UiOrigin, html: &str, rect: Rect) -> Option<WebView> {
-        const CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'\">";
-        // Dictionaries + `t()` go in first, so the page's own script can use them right away.
-        let i18n = include_str!("i18n.js")
-            .replace("/*LOCALES*/", include_str!("locales.json"))
-            .replace("/*LANG*/", &js(&self.lang.borrow()))
-            .replace("</", "<\\/");
-        let html = html.replacen("<head>", &format!("<head>{CSP}<script>{i18n}</script>"), 1);
-        let p = self.proxy.clone();
-        let b = wk::ui_builder()
-            .with_html(wk::ui_html(html))
-            .with_background_color(bg_of(&self.window))
-            .with_focused(true)
-            .with_navigation_handler(|url| url == "about:blank")
-            .with_ipc_handler(move |req| {
-                let _ = p.send_event(AppEvent::Ipc {
-                    origin,
-                    payload: req.into_body(),
-                });
-            });
-        wk::attach(b, rect, &self.window).ok()
-    }
-}
-
 /// Site key for per-site lists (`www.` dropped), if `host` is a plain host name.
 fn site_key(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
@@ -305,7 +149,7 @@ struct Tab {
     id: u32,
     url: String,
     title: String,
-    view: Option<WebView>, // None = unloaded to save memory
+    view: Option<ViewId>, // None = unloaded to save memory
     hidden_since: Instant,
     loading: bool,
     icon: String,
@@ -334,15 +178,8 @@ struct Tab {
     container: Container,
 }
 
-/// Every way a tab disappears (close, session lock, app exit) releases its view the same way.
-impl Drop for Tab {
-    fn drop(&mut self) {
-        self.drop_view();
-    }
-}
-
 impl Tab {
-    fn new(id: u32, url: String, view: Option<WebView>) -> Self {
+    fn new(id: u32, url: String, view: Option<ViewId>) -> Self {
         Self {
             id,
             url,
@@ -367,9 +204,9 @@ impl Tab {
     }
 
     /// Frees the page (unload/close/lock); stops its reporting and releases the view.
-    fn drop_view(&mut self) {
+    fn drop_view<B: WebViewBackend>(&mut self, backend: &mut B) {
         if let Some(v) = self.view.take() {
-            wk::forget(&v);
+            backend.destroy_view(v);
         }
     }
 
@@ -390,17 +227,16 @@ impl Tab {
 struct Session {
     vault: Vault,
     data: VaultData,
-    store: wk::Store,
-    toolbar: WebView,
+    toolbar: ViewId,
     tabs: Vec<Tab>,
     active: usize,
-    panel: Option<WebView>,
+    panel: Option<ViewId>,
     panel_section: String,
     find_open: bool,
     zoom: f64,
     dirty: bool,
     saving: bool,
-    /// Save requested while an export was running (strongest `After` wins), run afterwards.
+    /// Save requested while an export was running (strongest `SaveFollowUp` wins), run afterwards.
     queued: Option<SaveFollowUp>,
     /// Bumped whenever cookies are deleted; an export requested before that is stale.
     cookie_epoch: u64,
@@ -412,7 +248,7 @@ struct Session {
     closed: Vec<String>,
     asks: Vec<Ask>,
     /// Popover under the address bar: site info (lock icon) or ad-block shield; left edge, height.
-    site: Option<WebView>,
+    site: Option<ViewId>,
     shield_open: bool,
     /// Tab whose page is in element fullscreen (video): its view fills the window, toolbar hidden.
     video_fullscreen: Option<u32>,
@@ -423,15 +259,13 @@ struct Session {
     page_due: Option<Instant>,
     /// Page shim settings changed: tab views still carry the old one; rebuilt on next activation.
     views_stale: bool,
-    /// In-memory stores of the ephemeral containers that have tabs.
-    containers: HashMap<Container, wk::Store>,
     /// What the shields did this session (crow:shields).
     stats: ShieldStats,
     update: Option<update::Info>,
     update_bar: bool,
     update_busy: bool,
-    /// UI language (shared with `TabCtx::lang`) for backend notifications.
-    lang: Rc<RefCell<String>>,
+    /// Current UI language for notifications and error pages.
+    lang: String,
     /// Last known default-browser status (None = not checked yet).
     default_browser: Option<default_browser::Status>,
 }
@@ -445,21 +279,25 @@ impl Session {
             + if self.update_bar { UPD_H } else { 0.0 }
     }
 
-    fn poll_icons(&mut self, proxy: &EventLoopProxy<AppEvent>) {
+    fn poll_icons<B: WebViewBackend>(&mut self, backend: &B, proxy: &EventLoopProxy<AppEvent>) {
         self.fav_due = None;
         for t in &mut self.tabs {
             if t.fav_tries == 0 {
                 continue;
             }
-            let Some(v) = &t.view else {
+            let Some(v) = t.view else {
                 t.fav_tries = 0;
                 continue;
             };
             t.fav_tries -= 1;
             let (p, tab) = (proxy.clone(), t.id);
-            wk::eval_isolated(v, FAV_READ, move |data| {
-                let _ = p.send_event(AppEvent::Icon { tab, data });
-            });
+            backend.eval_isolated(
+                v,
+                FAV_READ,
+                Box::new(move |data| {
+                    let _ = p.send_event(AppEvent::Icon { tab, data });
+                }),
+            );
             if t.fav_tries > 0 {
                 self.fav_due = Some(Instant::now() + FAV_POLL);
             }
@@ -468,56 +306,58 @@ impl Session {
 
     /// Active page, in the isolated world (no IPC in tabs): what the shim reported and whether
     /// it has a video. crow:gamepad gets the controllers Crow's bridge sees instead (`pads`).
-    fn poll_page(&self, proxy: &EventLoopProxy<AppEvent>, pads: Option<&[gamepad::PadInfo]>) {
+    fn poll_page<B: WebViewBackend>(
+        &self,
+        backend: &B,
+        proxy: &EventLoopProxy<AppEvent>,
+        pads: Option<&[gamepad::PadInfo]>,
+    ) {
         let Some(t) = self.cur() else { return };
-        let Some(v) = &t.view else { return };
+        let Some(v) = t.view else { return };
         if t.internal && t.url == GAMEPAD_URL {
             let list = json!(pads);
-            return wk::eval_isolated(v, &format!("window.__crowSys && window.__crowSys({list})"), |_| {});
+            return backend.eval_isolated(
+                v,
+                &format!("window.__crowSys && window.__crowSys({list})"),
+                Box::new(|_| {}),
+            );
         }
         if !t.url.starts_with("http") {
             return;
         }
         let (p, tab) = (proxy.clone(), t.id);
-        wk::eval_isolated(v, PAGE_READ, move |data| {
-            let _ = p.send_event(AppEvent::PageState { tab, data });
-        });
-    }
-
-    /// Store of `c`: the vault-backed one, or the container's own in-memory store.
-    fn store_for(&mut self, c: Container) -> wk::Store {
-        if c == Container::Default {
-            return self.store.clone();
-        }
-        self.containers.entry(c).or_insert_with(wk::new_container_store).clone()
+        backend.eval_isolated(
+            v,
+            PAGE_READ,
+            Box::new(move |data| {
+                let _ = p.send_event(AppEvent::PageState { tab, data });
+            }),
+        );
     }
 
     /// Containers without tabs lose their store (and every cookie and cache in it).
-    fn drop_unused_containers(&mut self) {
-        let tabs = &self.tabs;
-        self.containers.retain(|c, store| {
-            let used = tabs.iter().any(|t| t.container == *c);
-            if !used {
-                wk::drop_container_store(store);
+    fn drop_unused_containers<B: WebViewBackend>(&self, backend: &mut B) {
+        for c in Container::ALL {
+            if c != Container::Default && !self.tabs.iter().any(|t| t.container == c) {
+                backend.drop_container(c);
             }
-            used
-        });
+        }
     }
 
     fn cur(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
-    fn view(&self) -> Option<&WebView> {
-        self.cur().and_then(|t| t.view.as_ref())
+    fn view(&self) -> Option<ViewId> {
+        self.cur().and_then(|t| t.view)
     }
 
     /// Re-evaluates the content blocker of every loaded tab (global toggle, allowlist, new rules).
-    fn apply_rules_all(&mut self, cfg: &Settings) {
+    fn apply_rules_all<B: WebViewBackend>(&mut self, backend: &B, cfg: &Settings) {
         for t in &mut self.tabs {
             t.blocking = None;
             let url = t.url.clone();
-            apply_rules(cfg, t, &url);
+            apply_rules(backend, cfg, t, &url);
         }
     }
 
@@ -525,34 +365,44 @@ impl Session {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    fn eval(&self, js: &str) {
-        let _ = self.toolbar.evaluate_script(js);
+    fn eval<B: WebViewBackend>(&self, backend: &B, js: &str) {
+        backend.eval(self.toolbar, js);
     }
 
-    fn toast(&self, msg: &str) {
-        self.eval(&format!("toast({})", js(msg)));
+    fn toast<B: WebViewBackend>(&self, backend: &B, msg: &str) {
+        self.eval(backend, &format!("toast({})", js(msg)));
     }
 
     fn tr(&self, key: &str, args: &[&str]) -> String {
-        settings::tr(&self.lang.borrow(), key, args)
+        settings::tr(&self.lang, key, args)
     }
 
     /// Notification from `locales.json`, formatted in the current UI language.
-    fn note(&self, key: &str, args: &[&str]) {
-        self.toast(&self.tr(key, args));
+    fn note<B: WebViewBackend>(&self, backend: &B, key: &str, args: &[&str]) {
+        self.toast(backend, &self.tr(key, args));
     }
 
-    fn loaded(&self) -> impl Iterator<Item = &WebView> {
-        self.tabs.iter().filter_map(|t| t.view.as_ref())
+    fn loaded(&self) -> impl Iterator<Item = ViewId> + '_ {
+        self.tabs.iter().filter_map(|t| t.view)
     }
 
-    fn close_panel(&mut self) -> bool {
-        self.site = None;
-        if self.panel.take().is_none() {
-            return false;
+    fn close_site<B: WebViewBackend>(&mut self, backend: &mut B) -> bool {
+        if let Some(v) = self.site.take() {
+            backend.destroy_view(v);
+            true
+        } else {
+            false
         }
+    }
+
+    fn close_panel<B: WebViewBackend>(&mut self, backend: &mut B) -> bool {
+        self.close_site(backend);
+        let Some(p) = self.panel.take() else {
+            return false;
+        };
+        backend.destroy_view(p);
         if let Some(v) = self.view() {
-            let _ = v.focus();
+            backend.focus(v);
         }
         true
     }
@@ -579,7 +429,7 @@ impl Session {
         self.dirty = false;
     }
 
-    fn sync(&self, cfg: &Settings) {
+    fn sync<B: WebViewBackend>(&self, backend: &B, cfg: &Settings) {
         let cur = self.cur();
         let url = cur.map_or("", |t| t.url.as_str());
         let tabs: Vec<_> = self
@@ -596,7 +446,7 @@ impl Session {
             "login": logged_in(&self.data.cookies, &host_of(url)),
             "blocked": cur.map_or(0, |t| t.blocked),
             "gamepad": cur.is_some_and(|t| t.gamepad),
-            "video": wk::PIP && cur.is_some_and(|t| t.video),
+            "video": backend.supports_pip() && cur.is_some_and(|t| t.video),
             "bookmarked": self.data.bookmarks.iter().any(|b| b.url == url),
             "downloads": self.data.downloads.iter().filter(|d| d.state == "active").count(),
             "panel": if self.panel.is_some() { self.panel_section.as_str() } else { "" },
@@ -610,11 +460,11 @@ impl Session {
                 "version": u.version, "busy": self.update_busy, "asset": u.asset.is_some(),
             })),
         });
-        self.eval(&format!("render({state})"));
+        self.eval(backend, &format!("render({state})"));
     }
 
     /// Shield popover data (`get-adblock-stats`): current site and lifetime counts with estimates.
-    fn shield_data(&self, cfg: &Settings) -> serde_json::Value {
+    fn shield_data<B: WebViewBackend>(&self, backend: &B, cfg: &Settings) -> serde_json::Value {
         let url = self.cur().map_or("", |t| t.url.as_str());
         let host = if url.starts_with("http") {
             host_of(url)
@@ -627,7 +477,7 @@ impl Session {
             "host": host,
             "is_enabled": cfg.adblock,
             "allowed": cfg.allowed(&host),
-            "available": wk::BLOCK_STATS,
+            "available": backend.supports_block_stats(),
             "tab_blocked": tab,
             "tab_bytes": tab * BLOCK_BYTES,
             "tab_ms": tab * BLOCK_MS,
@@ -643,20 +493,20 @@ impl Session {
     }
 
     /// Built-in page for `url`; crow:shields gets this session's numbers rendered in.
-    fn internal(&self, url: &str, cfg: &Settings) -> Option<(&'static str, String)> {
+    fn internal<B: WebViewBackend>(&self, backend: &B, url: &str, cfg: &Settings) -> Option<(&'static str, String)> {
         let address = internal_address(url)?;
-        let stats = if address == SHIELDS_URL { self.shields_html(cfg) } else { String::new() };
+        let stats = if address == SHIELDS_URL { self.shields_html(backend, cfg) } else { String::new() };
         internal_page(address, &cfg.language, &stats)
     }
 
-    fn shields_html(&self, cfg: &Settings) -> String {
+    fn shields_html<B: WebViewBackend>(&self, backend: &B, cfg: &Settings) -> String {
         let counts = Container::ALL.map(|c| self.tabs.iter().filter(|t| t.container == c).count());
-        pages::shields_html(cfg, &self.stats, self.data.blocked_total, wk::BLOCK_STATS, counts)
+        pages::shields_html(cfg, &self.stats, self.data.blocked_total, backend.supports_block_stats(), counts)
     }
 
-    fn push_shield(&self, cfg: &Settings) {
-        if let (Some(v), true) = (&self.site, self.shield_open) {
-            let _ = v.evaluate_script(&format!("update({})", self.shield_data(cfg)));
+    fn push_shield<B: WebViewBackend>(&self, backend: &B, cfg: &Settings) {
+        if let (Some(v), true) = (self.site, self.shield_open) {
+            backend.eval(v, &format!("update({})", self.shield_data(backend, cfg)));
         }
     }
 
@@ -681,17 +531,20 @@ impl Session {
         .to_string()
     }
 
-    fn refresh_panel(&self, cfg: &Settings) {
-        if let Some(p) = &self.panel {
-            let _ = p.evaluate_script(&format!("setData({})", self.panel_data(cfg, "")));
+    fn refresh_panel<B: WebViewBackend>(&self, backend: &B, cfg: &Settings) {
+        if let Some(p) = self.panel {
+            backend.eval(p, &format!("setData({})", self.panel_data(cfg, "")));
         }
     }
 }
 
-pub struct App {
-    ctx: TabCtx,
+pub struct App<B: WebViewBackend> {
+    backend: B,
+    proxy: EventLoopProxy<AppEvent>,
+    lang: String,
+    pad_event: String,
     cfg: Settings,
-    lock: Option<WebView>,
+    lock: Option<ViewId>,
     s: Option<Session>,
     pub exit: bool,
     next_tick: Instant,
@@ -709,61 +562,16 @@ pub struct App {
     focused: bool,
 }
 
-impl App {
-    pub fn new(window: Window, proxy: EventLoopProxy<AppEvent>) -> Self {
+impl<B: WebViewBackend> App<B> {
+    pub fn new(mut backend: B, proxy: EventLoopProxy<AppEvent>) -> Self {
         refresh_rules(proxy.clone(), Vec::new(), false);
-        let p = proxy.clone();
-        wk::on_blocked(move || {
-            let _ = p.send_event(AppEvent::Blocked);
-        });
-        let p = proxy.clone();
-        wk::on_fullscreen(move |tab, on| {
-            let _ = p.send_event(AppEvent::Fullscreen { tab, on });
-        });
-        let p = proxy.clone();
-        wk::on_tls_error(move |tab, url, reasons| {
-            let _ = p.send_event(AppEvent::TlsError { tab, url, reasons });
-        });
-        let p = proxy.clone();
-        wk::on_net_error(move |tab, url, reason| {
-            let _ = p.send_event(AppEvent::NetError { tab, url, reason });
-        });
-        let p = proxy.clone();
-        wk::on_crash(move |tab_id| {
-            let _ = p.send_event(AppEvent::WebProcessTerminated { tab_id });
-        });
-        #[cfg(target_os = "linux")]
-        {
-            let (p0, p1, p2) = (proxy.clone(), proxy.clone(), proxy.clone());
-            wk::watch_downloads(
-                &wk::new_store(),
-                move |key, url, name| {
-                    let _ = p0.send_event(AppEvent::DownloadAsk {
-                        key,
-                        tab: None,
-                        url,
-                        name,
-                    });
-                },
-                move |url, path| {
-                    let _ = p1.send_event(AppEvent::DownloadStarted { url, path });
-                },
-                move |url, ok| {
-                    let _ = p2.send_event(AppEvent::DownloadDone { url, ok });
-                },
-            );
-        }
-        let ctx = TabCtx {
-            window: Rc::new(window),
-            proxy,
-            next_id: Rc::new(Cell::new(1)),
-            adblock: Rc::new(Cell::new(true)),
-            lang: Rc::new(RefCell::new(settings::stored_language())),
-            page_js: Rc::new(RefCell::new(String::new())),
-            pad_event: pad_event_name().into(),
-        };
+        let pad_event = pad_event_name();
+        backend.set_isolated_script(PAGE_LISTEN_JS.replace("/*EVENT*/''", &js(&pad_event)));
         let mut app = Self {
-            ctx,
+            backend,
+            proxy,
+            lang: settings::stored_language(),
+            pad_event,
             cfg: Settings::default(), // real settings live in the vault
             lock: None,
             s: None,
@@ -782,18 +590,53 @@ impl App {
         app
     }
 
+    fn bg(&self) -> RGBA {
+        if self.backend.is_light_theme() {
+            BG_LIGHT
+        } else {
+            BG_DARK
+        }
+    }
+
+    fn ui_view(&mut self, origin: UiOrigin, html: &str, rect: Rect) -> Option<ViewId> {
+        const CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'\">";
+        let i18n = include_str!("i18n.js")
+            .replace("/*LOCALES*/", include_str!("locales.json"))
+            .replace("/*LANG*/", &js(&self.lang))
+            .replace("</", "<\\/");
+        let html = html.replacen("<head>", &format!("<head>{CSP}<script>{i18n}</script>"), 1);
+        let bg = self.bg();
+        self.backend
+            .create_ui_view(UiViewSpec {
+                origin,
+                html,
+                rect,
+                background: bg,
+                focused: true,
+            })
+            .ok()
+    }
+
+    fn set_lock(&mut self, new_lock: Option<ViewId>) {
+        if let Some(old) = std::mem::replace(&mut self.lock, new_lock) {
+            self.backend.destroy_view(old);
+        }
+    }
+
     fn show_lock(&mut self) {
         let mode = if Vault::exists() { "unlock" } else { "create" };
         let html = include_str!("lock.html")
             .replace("/*MODE*/", &js(mode))
             .replace("/*LOGO*/", include_str!("../assets/logo.svg"));
-        self.lock = self.ctx.ui_view(UiOrigin::Lock, &html, full_rect(&self.ctx.window));
+        let rect = full_rect(self.backend.window());
+        let view = self.ui_view(UiOrigin::Lock, &html, rect);
+        self.set_lock(view);
     }
 
     /// Lock-screen error (`key` in `locales.json`), shown in the UI language.
     fn lock_fail(&self, key: &str) {
-        if let Some(l) = &self.lock {
-            let _ = l.evaluate_script(&format!("fail(t({}))", js(key)));
+        if let Some(l) = self.lock {
+            self.backend.eval(l, &format!("fail(t({}))", js(key)));
         }
     }
 
@@ -807,23 +650,26 @@ impl App {
     }
 
     pub fn resize(&self) {
-        let w = &self.ctx.window;
-        if let Some(l) = &self.lock {
-            wk::set_bounds(l, full_rect(w));
+        let w = self.backend.window();
+        if let Some(l) = self.lock {
+            self.backend.set_bounds(l, full_rect(w));
         }
         if let Some(s) = &self.s {
-            let full = s.video_fullscreen.and_then(|id| s.tab_idx(id)).and_then(|i| s.tabs[i].view.as_ref());
-            let _ = s.toolbar.set_visible(full.is_none());
-            wk::set_bounds(&s.toolbar, toolbar_rect(w, s.top()));
+            let full = s
+                .video_fullscreen
+                .and_then(|id| s.tab_idx(id))
+                .and_then(|i| s.tabs[i].view);
+            self.backend.set_visible(s.toolbar, full.is_none());
+            self.backend.set_bounds(s.toolbar, toolbar_rect(w, s.top()));
             let c = content_rect(w, s.top());
-            for v in s.loaded().chain(s.panel.as_ref()) {
-                wk::set_bounds(v, c);
+            for v in s.loaded().chain(s.panel) {
+                self.backend.set_bounds(v, c);
             }
             if let Some(v) = full {
-                wk::set_bounds(v, full_rect(w));
+                self.backend.set_bounds(v, full_rect(w));
             }
-            if let Some(v) = &s.site {
-                wk::set_bounds(v, site_rect(w, s.site_x, s.site_h));
+            if let Some(v) = s.site {
+                self.backend.set_bounds(v, site_rect(w, s.site_x, s.site_h));
             }
         }
     }
@@ -831,13 +677,13 @@ impl App {
     /// Greys out the drawn window controls (Linux) like macOS does for inactive windows.
     pub fn focused(&mut self, on: bool) {
         self.focused = on;
-        let js = format!("setFocus({on})");
-        for v in self.lock.iter().chain(self.s.as_ref().map(|s| &s.toolbar)) {
-            let _ = v.evaluate_script(&js);
+        let script = format!("setFocus({on})");
+        for v in self.lock.into_iter().chain(self.s.as_ref().map(|s| s.toolbar)) {
+            self.backend.eval(v, &script);
         }
         // Back from the macOS confirmation dialog / system settings: refresh the status.
         if on && self.s.as_ref().is_some_and(|s| s.panel.is_some() && s.panel_section == "settings") {
-            default_browser::query(self.ctx.proxy.clone(), false);
+            default_browser::query(self.proxy.clone(), false);
         }
     }
 
@@ -856,10 +702,10 @@ impl App {
                 let Some(s) = self.s.as_mut() else { return };
                 s.default_browser = Some(status);
                 if let Some(key) = note {
-                    s.note(key, &[]);
+                    s.note(&self.backend, key, &[]);
                 }
-                if let Some(p) = &s.panel {
-                    let _ = p.evaluate_script(&format!("setDefaultBrowser({})", json!(status)));
+                if let Some(p) = s.panel {
+                    self.backend.eval(p, &format!("setDefaultBrowser({})", json!(status)));
                 }
             }
             AppEvent::AdoptTab { id, opener } => self.adopt(id, opener),
@@ -873,10 +719,10 @@ impl App {
             AppEvent::DownloadDone { url, ok } => self.download_done(&url, ok),
             AppEvent::FindResult(r) => {
                 if let Some(s) = &self.s {
-                    s.eval(&format!(
-                        "findCount({})",
-                        r.trim().parse::<u32>().unwrap_or(0)
-                    ));
+                    s.eval(
+                        &self.backend,
+                        &format!("findCount({})", r.trim().parse::<u32>().unwrap_or(0)),
+                    );
                 }
             }
             AppEvent::Cookies(c, after, token, epoch) => self.saved(c, after, token, epoch),
@@ -884,7 +730,7 @@ impl App {
             AppEvent::SiteCookies { cookies, clear } => self.site_cookies(cookies, clear),
             AppEvent::VaultSessions { cookies, revoke } => self.vault_sessions(cookies, revoke),
             AppEvent::RulesCached { id, hash } => {
-                let (p, p2) = (self.ctx.proxy.clone(), self.ctx.proxy.clone());
+                let (p, p2) = (self.proxy.clone(), self.proxy.clone());
                 let ok = move || {
                     let _ = p.send_event(AppEvent::RulesReady);
                 };
@@ -911,7 +757,7 @@ impl App {
                         let _ = p.send_event(e);
                     });
                 };
-                wk::load_rules(id, ok, fail);
+                self.backend.load_rules(id, Box::new(ok), Box::new(fail));
             }
             AppEvent::RulesBuilt {
                 id,
@@ -919,20 +765,23 @@ impl App {
                 json,
                 parts,
             } => {
-                let p = self.ctx.proxy.clone();
-                wk::compile_rules(id, json, move || {
-                    adblock::mark_compiled(id, &hash, parts);
-                    let _ = p.send_event(AppEvent::RulesReady);
-                });
+                let p = self.proxy.clone();
+                self.backend.compile_rules(
+                    id,
+                    json,
+                    Box::new(move || {
+                        adblock::mark_compiled(id, &hash, parts);
+                        let _ = p.send_event(AppEvent::RulesReady);
+                    }),
+                );
             }
             AppEvent::RulesOff(id) => {
-                wk::drop_rules(id);
+                self.backend.drop_rules(id);
                 adblock::forget(id);
                 self.handle(AppEvent::RulesReady);
             }
             AppEvent::Blocked => {
-                let blocked = wk::take_blocked();
-                let hosts = wk::take_blocked_hosts();
+                let (blocked, hosts) = self.backend.take_blocked();
                 let Some(s) = self.s.as_mut() else { return };
                 for (id, n) in blocked {
                     if let Some(i) = s.tab_idx(id) {
@@ -949,8 +798,8 @@ impl App {
                     }
                 }
                 let n = s.cur().map_or(0, |t| t.blocked);
-                s.eval(&format!("setBlocked({n})"));
-                s.push_shield(&self.cfg);
+                s.eval(&self.backend, &format!("setBlocked({n})"));
+                s.push_shield(&self.backend, &self.cfg);
             }
             AppEvent::TlsError { tab, url, reasons } => self.tls_error(tab, url, &reasons),
             AppEvent::WebProcessTerminated { tab_id } => self.web_process_terminated(tab_id),
@@ -964,7 +813,7 @@ impl App {
                 let Some(s) = self.s.as_mut() else { return };
                 s.video_fullscreen = if on { Some(tab) } else { s.video_fullscreen.filter(|t| *t != tab) };
                 if on {
-                    s.site = None;
+                    s.close_site(&mut self.backend);
                 }
                 // WebKit fullscreens the window itself; this makes the view fill it.
                 self.resize();
@@ -972,24 +821,24 @@ impl App {
             AppEvent::RulesNote(errors) => {
                 if let Some(s) = &self.s {
                     if errors.is_empty() {
-                        s.note("adblock_lists_updated", &[]);
+                        s.note(&self.backend, "adblock_lists_updated", &[]);
                     } else {
                         let msg: Vec<_> = errors.iter().map(|&(k, name)| s.tr(k, &[name])).collect();
-                        s.toast(&msg.join(", "));
+                        s.toast(&self.backend, &msg.join(", "));
                     }
                 }
             }
             AppEvent::RulesReady => {
                 if let Some(s) = self.s.as_mut() {
-                    s.apply_rules_all(&self.cfg);
-                    s.refresh_panel(&self.cfg);
+                    s.apply_rules_all(&self.backend, &self.cfg);
+                    s.refresh_panel(&self.backend, &self.cfg);
                 }
             }
             AppEvent::Icon { tab, data } => self.icon(tab, data),
             AppEvent::PageState { tab, data } => self.page_state(tab, &data),
             AppEvent::Pip(r) => {
                 if let (Some(s), "none") = (&self.s, r.as_str()) {
-                    s.note("pip_none", &[]);
+                    s.note(&self.backend, "pip_none", &[]);
                 }
             }
             AppEvent::Gamepads(state) => self.push_pads(&state),
@@ -1000,15 +849,15 @@ impl App {
                 match path {
                     // Installer is never run by Crow; the user opens it from the file manager.
                     Some(p) => {
-                        wk::reveal(&p.to_string_lossy());
+                        self.backend.reveal_file(&p.to_string_lossy());
                         s.update_bar = false;
                         self.resize();
                     }
-                    None => s.note("update_download_failed", &[]),
+                    None => s.note(&self.backend, "update_download_failed", &[]),
                 }
                 if let Some(s) = &self.s {
-                    s.sync(&self.cfg);
-                    s.refresh_panel(&self.cfg);
+                    s.sync(&self.backend, &self.cfg);
+                    s.refresh_panel(&self.backend, &self.cfg);
                 }
             }
         }
@@ -1031,14 +880,14 @@ impl App {
         if let Some(s) = self.s.as_mut()
             && s.fav_due.is_some_and(|d| now >= d)
         {
-            s.poll_icons(&self.ctx.proxy);
+            s.poll_icons(&self.backend, &self.proxy);
         }
         if let Some(s) = self.s.as_mut()
             && s.page_due.is_none_or(|d| now >= d)
         {
             s.page_due = Some(now + PAGE_POLL);
             let pads = self.pads.as_ref().map(gamepad::Bridge::pads);
-            s.poll_page(&self.ctx.proxy, pads.as_deref());
+            s.poll_page(&self.backend, &self.proxy, pads.as_deref());
         }
         self.sync_pads();
         if now < self.next_tick {
@@ -1051,13 +900,13 @@ impl App {
             let mut changed = false;
             for (i, t) in s.tabs.iter_mut().enumerate() {
                 if i != s.active && t.view.is_some() && t.hidden_since.elapsed() >= limit {
-                    t.drop_view();
+                    t.drop_view(&mut self.backend);
                     t.loading = false;
                     changed = true;
                 }
             }
             if changed {
-                s.sync(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
             }
         }
         if s.dirty && !s.saving && s.ready {
@@ -1078,7 +927,7 @@ impl App {
     /// with gamepads on (or crow:gamepad). A new target gets the full state once.
     fn sync_pads(&mut self) {
         if self.pads.is_none() && self.cfg.gamepad_anywhere() {
-            self.pads = Some(gamepad::Bridge::start(self.ctx.proxy.clone()));
+            self.pads = Some(gamepad::Bridge::start(self.proxy.clone()));
         }
         let Some(b) = &self.pads else { return };
         let session = self.s.as_ref().filter(|s| self.focused && s.ready);
@@ -1102,15 +951,15 @@ impl App {
     /// pages cannot know) or crow:gamepad's isolated-world driver.
     fn push_pads(&self, state: &str) {
         let Some(t) = self.s.as_ref().and_then(Session::cur) else { return };
-        let Some(v) = &t.view else { return };
+        let Some(v) = t.view else { return };
         if self.pad_target.as_ref().is_none_or(|(id, ..)| *id != t.id) {
             return;
         }
         if t.internal {
-            wk::eval_isolated(v, &format!("window.__crowPads && window.__crowPads({state})"), |_| {});
+            self.backend.eval_isolated(v, &format!("window.__crowPads && window.__crowPads({state})"), Box::new(|_| {}));
         } else {
-            let name = js(&format!("{}p", self.ctx.pad_event));
-            let _ = v.evaluate_script(&format!("document.dispatchEvent(new CustomEvent({name}, {{ detail: {} }}))", js(state)));
+            let name = js(&format!("{}p", self.pad_event));
+            self.backend.eval(v, &format!("document.dispatchEvent(new CustomEvent({name}, {{ detail: {} }}))", js(state)));
         }
     }
 
@@ -1120,19 +969,18 @@ impl App {
             // Only while the press that asked for it is still held (IPC is async: after a quick
             // click the button is already up) and never in fullscreen, where there is nothing to move.
             "drag" => {
-                let w = &self.ctx.window;
-                if w.fullscreen().is_none() && wk::left_button_down() {
-                    let _ = w.drag_window();
+                if self.backend.window().fullscreen().is_none() && self.backend.left_button_down() {
+                    let _ = self.backend.window().drag_window();
                 }
             }
             "quit" | "win-close" => self.quit(),
-            "win-min" => self.ctx.window.set_minimized(true),
+            "win-min" => self.backend.window().set_minimized(true),
             "win-max" => {
-                let w = &self.ctx.window;
+                let w = self.backend.window();
                 w.set_maximized(!w.is_maximized());
             }
             "fullscreen" => {
-                let w = &self.ctx.window;
+                let w = self.backend.window();
                 w.set_fullscreen(if w.fullscreen().is_some() {
                     None
                 } else {
@@ -1177,33 +1025,38 @@ impl App {
             .take()
             .or_else(Settings::take_legacy)
             .unwrap_or_default();
-        self.ctx.adblock.set(self.cfg.adblock);
-        *self.ctx.page_js.borrow_mut() =
-            adblock::defuser(self.cfg.gamepad_enabled, &self.cfg.gamepad_sites, &self.cfg.webgl_off, &self.ctx.pad_event);
+        self.backend.set_adblock_default(self.cfg.adblock);
+        self.backend.set_defuser_script(adblock::defuser(
+            self.cfg.gamepad_enabled,
+            &self.cfg.gamepad_sites,
+            &self.cfg.webgl_off,
+            &self.pad_event,
+        ));
         // The vault is authoritative; the plain copy only serves the next lock screen.
         settings::store_language(&self.cfg.language);
-        self.ctx.lang.borrow_mut().clone_from(&self.cfg.language);
-        let w = &self.ctx.window;
-        wk::set_theme(w, theme_of(&self.cfg.theme));
-        let html = include_str!("toolbar.html").to_string();
-        let Some(toolbar) = self.ctx.ui_view(UiOrigin::Toolbar, &html, toolbar_rect(w, TABS_H + NAV_H)) else {
+        self.lang.clone_from(&self.cfg.language);
+        self.backend.set_theme(theme_of(&self.cfg.theme));
+        let rect = toolbar_rect(self.backend.window(), TABS_H + NAV_H);
+        let Some(toolbar) = self.ui_view(UiOrigin::Toolbar, include_str!("toolbar.html"), rect) else {
             return self.lock_fail("window_failed");
         };
-        self.lock = None;
-        let store = wk::new_store();
-        let p = self.ctx.proxy.clone();
-        wk::import_cookies(&store, &data.cookies, move || {
-            let _ = p.send_event(AppEvent::CookiesRestored);
-        });
+        self.set_lock(None);
+        self.backend.init_default_store();
+        let p = self.proxy.clone();
+        self.backend.import_cookies(
+            &data.cookies,
+            Box::new(move || {
+                let _ = p.send_event(AppEvent::CookiesRestored);
+            }),
+        );
         // If WebKit never answers, the session still opens (see `timer`).
         self.restore_by = Some(Instant::now() + RESTORE_TIMEOUT);
         self.sessions += 1;
         self.s = Some(Session {
-            lang: self.ctx.lang.clone(),
+            lang: self.lang.clone(),
             token: self.sessions,
             vault,
             data,
-            store,
             toolbar,
             tabs: Vec::new(),
             active: 0,
@@ -1228,7 +1081,6 @@ impl App {
             fav_due: None,
             page_due: None,
             views_stale: false,
-            containers: HashMap::new(),
             stats: ShieldStats::default(),
             update: None,
             update_bar: false,
@@ -1259,7 +1111,7 @@ impl App {
         };
         // Only the active tab is loaded; the rest load on first click.
         for url in urls {
-            s.tabs.push(Tab::new(self.ctx.next(), url, None));
+            s.tabs.push(Tab::new(self.backend.next_tab_id(), url, None));
         }
         s.active = active;
         self.activate(active);
@@ -1268,10 +1120,10 @@ impl App {
         }
         if self.cfg.updates && !self.update_checked {
             self.update_checked = true;
-            update::check(self.ctx.proxy.clone(), false);
+            update::check(self.proxy.clone(), false);
             let stale = adblock::stale(self.cfg.adblock_easylist, self.cfg.adblock_hosts);
             if !stale.is_empty() {
-                refresh_rules(self.ctx.proxy.clone(), stale, false);
+                refresh_rules(self.proxy.clone(), stale, false);
             }
         }
     }
@@ -1281,52 +1133,61 @@ impl App {
         if idx >= s.tabs.len() {
             return;
         }
-        s.close_panel();
+        s.close_panel(&mut self.backend);
         // New gamepad setting: every view is rebuilt with the new shim when it is shown again.
         if std::mem::take(&mut s.views_stale) {
             for t in &mut s.tabs {
-                t.drop_view();
+                t.drop_view(&mut self.backend);
                 t.loading = false;
             }
         }
         // Switching away from a fullscreen video ends it (WebKit then restores the window).
-        if let Some(v) = s.video_fullscreen.take().and_then(|id| s.tab_idx(id)).and_then(|i| s.tabs[i].view.as_ref()) {
-            let _ = v.evaluate_script("document.webkitExitFullscreen && document.webkitExitFullscreen()");
+        if let Some(v) = s.video_fullscreen.take().and_then(|id| s.tab_idx(id)).and_then(|i| s.tabs[i].view) {
+            self.backend.eval(v, "document.webkitExitFullscreen && document.webkitExitFullscreen()");
         }
         if s.active != idx
             && let Some(t) = s.tabs.get_mut(s.active) {
                 t.hidden_since = Instant::now();
-                if let Some(v) = &t.view {
-                    let _ = v.set_visible(false);
+                if let Some(v) = t.view {
+                    self.backend.set_visible(v, false);
                 }
             }
         s.active = idx;
-        let rect = content_rect(&self.ctx.window, s.top());
+        let rect = content_rect(self.backend.window(), s.top());
+        let bg = if self.backend.is_light_theme() { BG_LIGHT } else { BG_DARK };
         // Built before borrowing the tab: crow:shields renders session data.
-        let page = if s.tabs[idx].view.is_none() { s.internal(&s.tabs[idx].url, &self.cfg) } else { None };
-        let store = s.store_for(s.tabs[idx].container);
+        let page = if s.tabs[idx].view.is_none() { s.internal(&self.backend, &s.tabs[idx].url, &self.cfg) } else { None };
         let tab = &mut s.tabs[idx];
         if tab.view.is_none() {
             let on = blocks(&self.cfg, &tab.url);
-            let config = wk::config(&store, on);
-            let url = if page.is_some() { None } else { Some(tab.url.as_str()) };
-            tab.view = self.ctx.build(tab.id, url, config, rect, on).ok();
+            let url = if page.is_some() { None } else { Some(tab.url.clone()) };
+            tab.view = self
+                .backend
+                .create_tab_view(TabViewSpec {
+                    tab_id: tab.id,
+                    container: tab.container,
+                    url,
+                    rect,
+                    background: bg,
+                    adblock: on,
+                })
+                .ok();
             tab.blocking = Some(on);
-            if let (Some((address, html)), Some(v)) = (page, &tab.view) {
+            if let (Some((address, html)), Some(v)) = (page, tab.view) {
                 tab.internal = true;
                 tab.url = address.into();
-                wk::load_internal(v, &html, INTERNAL_BASE);
+                self.backend.load_internal_html(v, &html, INTERNAL_BASE);
             }
-            if let Some(v) = &tab.view {
-                let _ = v.zoom(s.zoom);
+            if let Some(v) = tab.view {
+                self.backend.zoom(v, s.zoom);
             }
         }
-        if let Some(v) = &tab.view {
-            wk::set_bounds(v, rect);
-            let _ = v.set_visible(true);
-            let _ = v.focus();
+        if let Some(v) = tab.view {
+            self.backend.set_bounds(v, rect);
+            self.backend.set_visible(v, true);
+            self.backend.focus(v);
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     fn open_tab(&mut self, url: String) {
@@ -1336,7 +1197,7 @@ impl App {
     fn open_tab_in(&mut self, url: String, container: Container) {
         let Some(s) = self.s.as_mut() else { return };
         let at = (s.active + 1).min(s.tabs.len());
-        let mut tab = Tab::new(self.ctx.next(), url, None);
+        let mut tab = Tab::new(self.backend.next_tab_id(), url, None);
         tab.container = container;
         s.tabs.insert(at, tab);
         s.dirty = true;
@@ -1346,14 +1207,18 @@ impl App {
     /// Page shim for views built from now on; existing views are rebuilt when shown next (the
     /// visible one at once unless a panel is open, then when it closes).
     fn shim_changed(&mut self, now: bool) {
-        *self.ctx.page_js.borrow_mut() =
-            adblock::defuser(self.cfg.gamepad_enabled, &self.cfg.gamepad_sites, &self.cfg.webgl_off, &self.ctx.pad_event);
+        self.backend.set_defuser_script(adblock::defuser(
+            self.cfg.gamepad_enabled,
+            &self.cfg.gamepad_sites,
+            &self.cfg.webgl_off,
+            &self.pad_event,
+        ));
         let Some(s) = self.s.as_mut() else { return };
         s.views_stale = true;
         let active = s.active;
         for (i, t) in s.tabs.iter_mut().enumerate() {
             if i != active {
-                t.drop_view();
+                t.drop_view(&mut self.backend);
                 t.loading = false;
             }
         }
@@ -1384,23 +1249,22 @@ impl App {
                 }
             }
         }
-        self.ctx.window.set_focus();
+        self.backend.window().set_focus();
     }
 
     fn adopt(&mut self, id: u32, opener: u32) {
-        let view = PENDING.with(|p| {
-            let mut p = p.borrow_mut();
-            let i = p.iter().position(|(pid, _)| *pid == id)?;
-            Some(p.remove(i).1)
-        });
+        let view = self.backend.adopt_popup(id);
         let (Some(view), Some(s)) = (view, self.s.as_mut()) else {
+            if let Some(v) = view {
+                self.backend.destroy_view(v);
+            }
             return;
         };
-        let _ = view.zoom(s.zoom);
+        self.backend.zoom(view, s.zoom);
         let mut tab = Tab::new(id, String::new(), Some(view));
         // The popup already lives in the opener's store (WebKit copies its configuration).
         tab.container = s.tab_idx(opener).map_or(Container::Default, |i| s.tabs[i].container);
-        apply_rules(&self.cfg, &mut tab, "");
+        apply_rules(&self.backend, &self.cfg, &mut tab, "");
         let at = (s.active + 1).min(s.tabs.len());
         s.tabs.insert(at, tab);
         self.activate(at);
@@ -1419,8 +1283,8 @@ impl App {
                 s.closed.remove(0);
             }
         }
-        tab.drop_view();
-        s.drop_unused_containers();
+        tab.drop_view(&mut self.backend);
+        s.drop_unused_containers(&mut self.backend);
         s.dirty = true;
         if s.tabs.is_empty() {
             s.active = 0;
@@ -1437,8 +1301,8 @@ impl App {
 
     fn navigate(&mut self, url: String) {
         let Some(s) = self.s.as_mut() else { return };
-        s.close_panel();
-        let page = s.internal(&url, &self.cfg);
+        s.close_panel(&mut self.backend);
+        let page = s.internal(&self.backend, &url, &self.cfg);
         if let Some(t) = s.tabs.get_mut(s.active)
             && let Some((address, html)) = page
         {
@@ -1449,23 +1313,23 @@ impl App {
             t.icon.clear();
             // Focus leaves the address bar as for any other page: WebKit hands keyboard and
             // gamepad input only to the focused view (crow:gamepad stayed "not connected").
-            if let Some(v) = &t.view {
-                wk::load_internal(v, &html, INTERNAL_BASE);
-                let _ = v.focus();
+            if let Some(v) = t.view {
+                self.backend.load_internal_html(v, &html, INTERNAL_BASE);
+                self.backend.focus(v);
             }
-            return s.sync(&self.cfg);
+            return s.sync(&self.backend, &self.cfg);
         }
         if let Some(t) = s.tabs.get_mut(s.active) {
-            match &t.view {
+            match t.view {
                 // Address bar (and TLS badge) follow the finished load, not the request.
                 Some(v) => {
-                    let _ = v.load_url(&url);
-                    let _ = v.focus();
+                    self.backend.load_url(v, &url);
+                    self.backend.focus(v);
                 }
                 None => t.url = url,
             }
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     fn page_load(&mut self, id: u32, started: bool, url: String) {
@@ -1478,7 +1342,7 @@ impl App {
         let interstitial = (t.tls_error || t.internal || t.crashed || t.net_error) && local;
         // Allowlist follows the page being loaded: switched before its subresources are requested.
         if !url.is_empty() && !interstitial {
-            apply_rules(&self.cfg, t, &url);
+            apply_rules(&self.backend, &self.cfg, t, &url);
         }
         if started && !interstitial {
             t.tls_error = false;
@@ -1493,11 +1357,11 @@ impl App {
             t.loading = false;
             if t.internal
                 && t.url == GAMEPAD_URL
-                && let Some(v) = &t.view
+                && let Some(v) = t.view
             {
-                wk::eval_isolated(v, &gamepad_diag_js(self.cfg.gamepad_enabled), |_| {});
+                self.backend.eval_isolated(v, &gamepad_diag_js(self.cfg.gamepad_enabled), Box::new(|_| {}));
             }
-            return s.sync(&self.cfg);
+            return s.sync(&self.backend, &self.cfg);
         }
         if started {
             // Anti-spoofing: the address bar keeps the last finished URL until this load
@@ -1507,33 +1371,33 @@ impl App {
             t.blocked = 0;
             if i == s.active {
                 if s.shield_open {
-                    s.push_shield(&self.cfg); // stays open across its own on/off reload
+                    s.push_shield(&self.backend, &self.cfg); // stays open across its own on/off reload
                 } else {
-                    s.site = None; // describes the page being left
+                    s.close_site(&mut self.backend); // describes the page being left
                 }
-                s.eval("setBlocked(0)");
+                s.eval(&self.backend, "setBlocked(0)");
             }
             let js = format!("setLoading({id},true)");
-            return s.eval(&js);
+            return s.eval(&self.backend, &js);
         }
         t.loading = false;
         if !url.is_empty() {
             t.url.clone_from(&url);
         }
         // Lock only for a certificate WebKit validated, never from the "https://" prefix.
-        t.tls = match (url.split(':').next(), &t.view) {
-            (Some("https"), Some(v)) => match wk::tls(v) {
-                wk::Tls::Secure => "secure",
-                wk::Tls::Mixed => "mixed",
-                wk::Tls::Unverified => "broken",
+        t.tls = match (url.split(':').next(), t.view) {
+            (Some("https"), Some(v)) => match self.backend.tls_state(v) {
+                TlsState::Secure => "secure",
+                TlsState::Mixed => "mixed",
+                TlsState::Unverified => "broken",
             },
             (Some("https"), None) => "broken",
             (Some("http"), _) => "http",
             _ => "",
         };
-        match &t.view {
+        match t.view {
             Some(v) if url.starts_with("http") => {
-                wk::eval_isolated(v, FAV_JS, |_| {});
+                self.backend.eval_isolated(v, FAV_JS, Box::new(|_| {}));
                 t.fav_tries = FAV_TRIES;
                 s.fav_due.get_or_insert_with(|| Instant::now() + FAV_POLL);
             }
@@ -1555,7 +1419,7 @@ impl App {
             }
             s.dirty = true;
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     fn title(&mut self, id: u32, title: String) {
@@ -1566,7 +1430,7 @@ impl App {
         if let Some(e) = s.data.history.last_mut().filter(|e| e.url == t.url) {
             e.title.clone_from(&t.title);
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     /// WebKit refused the navigation (certificate). Shows a static interstitial in the tab (no
@@ -1582,13 +1446,13 @@ impl App {
         if !url.is_empty() {
             t.url = url;
         }
-        if let Some(v) = &t.view {
-            let _ = v.load_html(&interstitial(&s.lang.borrow(), &host_of(&t.url), reasons));
+        if let Some(v) = t.view {
+            self.backend.load_html(v, &interstitial(&s.lang, &host_of(&t.url), reasons));
         }
         if i == s.active {
-            s.site = None;
+            s.close_site(&mut self.backend);
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     /// Panic (⌘⇧X / Ctrl+Shift+X): ends the browsing session at once, without locking. Every tab
@@ -1600,25 +1464,21 @@ impl App {
     fn panic(&mut self) {
         let Some(s) = self.s.as_mut() else { return };
         eprintln!("[CrowBrowser] panic: wiping the session");
-        s.close_panel();
+        s.close_panel(&mut self.backend);
         s.video_fullscreen = None;
         for mut a in s.asks.drain(..) {
-            wk::decide_download(a.key, false, &a.url, None);
+            self.backend.decide_download(a.key, false, &a.url, None);
             a.url.zeroize();
             a.name.zeroize();
         }
         for t in &mut s.tabs {
-            t.drop_view();
+            t.drop_view(&mut self.backend);
             t.url.zeroize();
             t.title.zeroize();
             t.icon.zeroize();
         }
         s.tabs.clear();
-        for store in s.containers.values() {
-            wk::clear_store(store, || {});
-            wk::drop_container_store(store);
-        }
-        s.containers.clear();
+        self.backend.drop_all_containers();
         s.stats = ShieldStats::default();
         s.closed.iter_mut().for_each(Zeroize::zeroize);
         s.closed.clear();
@@ -1630,18 +1490,18 @@ impl App {
         s.data.downloads.clear();
         // An export started before the wipe can never write its cookies back.
         s.cookie_epoch += 1;
-        let p = self.ctx.proxy.clone();
-        wk::clear_store(&s.store, move || {
+        let p = self.proxy.clone();
+        self.backend.clear_default_store(Box::new(move || {
             let _ = p.send_event(AppEvent::StoreWiped);
-        });
-        s.tabs.push(Tab::new(self.ctx.next(), "about:blank".into(), None));
+        }));
+        s.tabs.push(Tab::new(self.backend.next_tab_id(), "about:blank".into(), None));
         s.active = 0;
         s.dirty = true;
         self.set_find(false);
         self.resize();
         self.activate(0);
         if let Some(s) = &self.s {
-            s.note("panic_done", &[]);
+            s.note(&self.backend, "panic_done", &[]);
         }
     }
 
@@ -1662,17 +1522,17 @@ impl App {
         t.tls = "";
         if active {
             t.crashed = true;
-            if let Some(v) = &t.view {
-                let _ = v.load_html(&crash_page(&s.lang.borrow(), &t.url));
+            if let Some(v) = t.view {
+                self.backend.load_html(v, &crash_page(&s.lang, &t.url));
             }
             if s.find_open {
-                s.eval("findCount(0)");
+                s.eval(&self.backend, "findCount(0)");
             }
-            s.site = None;
+            s.close_site(&mut self.backend);
         } else {
-            t.drop_view();
+            t.drop_view(&mut self.backend);
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
         if fullscreen {
             self.resize();
         }
@@ -1694,8 +1554,12 @@ impl App {
         let data = json!({ "host": host_of(url), "spoofed": adblock::PAD_ID, "report": report });
         let html = include_str!("gamepadinfo.html").replace("/*DATA*/", &data.to_string().replace("</", "<\\/"));
         let h = if s.site_h > 0.0 { s.site_h } else { 280.0 };
+        let rect = site_rect(self.backend.window(), s.site_x, h);
         s.shield_open = false;
-        s.site = self.ctx.ui_view(UiOrigin::GamepadInfo, &html, site_rect(&self.ctx.window, s.site_x, h));
+        let view = self.ui_view(UiOrigin::GamepadInfo, &html, rect);
+        if let Some(s) = self.s.as_mut() {
+            s.site = view;
+        }
     }
 
     /// `PAGE_READ` of a tab: gamepad and video chips, refused WebGL contexts (crow:shields).
@@ -1719,7 +1583,7 @@ impl App {
             changed = true;
         }
         if changed {
-            s.sync(&self.cfg);
+            s.sync(&self.backend, &self.cfg);
         }
     }
 
@@ -1736,13 +1600,13 @@ impl App {
         if !url.is_empty() {
             t.url = url;
         }
-        if let Some(v) = &t.view {
-            wk::load_internal(v, &game_page(&s.lang.borrow(), Some((reason, &t.url))), INTERNAL_BASE);
+        if let Some(v) = t.view {
+            self.backend.load_internal_html(v, &game_page(&s.lang, Some((reason, &t.url))), INTERNAL_BASE);
         }
         if i == s.active {
-            s.site = None;
+            s.close_site(&mut self.backend);
         }
-        s.sync(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
     }
 
     fn icon(&mut self, id: u32, data: String) {
@@ -1763,7 +1627,7 @@ impl App {
         let icon = if valid { data } else { String::new() };
         if t.icon != icon {
             t.icon = icon;
-            s.sync(&self.cfg);
+            s.sync(&self.backend, &self.cfg);
         }
     }
 
@@ -1777,23 +1641,23 @@ impl App {
                     self.resize();
                 }
             }
-            Ok(None) if manual => s.note("up_to_date", &[update::CURRENT]),
-            Err(e) if manual => s.note("update_check_failed", &[&s.tr(&e, &[])]),
+            Ok(None) if manual => s.note(&self.backend, "up_to_date", &[update::CURRENT]),
+            Err(e) if manual => s.note(&self.backend, "update_check_failed", &[&s.tr(&e, &[])]),
             _ => {}
         }
         if let Some(s) = &self.s {
-            s.sync(&self.cfg);
-            s.refresh_panel(&self.cfg);
+            s.sync(&self.backend, &self.cfg);
+            s.refresh_panel(&self.backend, &self.cfg);
         }
     }
 
     /// UI confirmation after an ad-block change: toolbar, panel, site popover; saved to the vault.
     fn adblock_changed(&mut self) {
         let Some(s) = self.s.as_ref() else { return };
-        s.sync(&self.cfg);
-        s.refresh_panel(&self.cfg);
+        s.sync(&self.backend, &self.cfg);
+        s.refresh_panel(&self.backend, &self.cfg);
         if s.shield_open {
-            s.push_shield(&self.cfg);
+            s.push_shield(&self.backend, &self.cfg);
         } else if s.site.is_some() {
             self.request_site_cookies(false);
         }
@@ -1802,15 +1666,17 @@ impl App {
 
     /// Exports live cookies for the logins panel (`revoke`: delete that site's first).
     fn request_sessions(&self, revoke: Option<String>) {
-        let Some(s) = self.s.as_ref() else { return };
-        let p = self.ctx.proxy.clone();
+        if self.s.is_none() {
+            return;
+        }
+        let p = self.proxy.clone();
         let revoke = RefCell::new(revoke);
-        wk::export_cookies(&s.store, move |cookies| {
+        self.backend.export_cookies(Box::new(move |cookies| {
             let _ = p.send_event(AppEvent::VaultSessions {
                 cookies,
                 revoke: revoke.borrow_mut().take(),
             });
-        });
+        }));
     }
 
     /// Logins panel data: one entry per site with cookies. Sanitized: no cookie names or values
@@ -1829,20 +1695,19 @@ impl App {
                 s.data.cookies.retain(|c| site_of(&c.domain) != site);
             }
             s.save_now(&self.cfg);
-            s.note("signed_out", &[&site]);
-            s.sync(&self.cfg);
-            // Once WebKit has deleted them, send the panel the fresh list.
-            let p = self.ctx.proxy.clone();
-            let store = s.store.clone();
-            return wk::delete_cookies(&s.store, &gone, move || {
-                let p = p.clone();
-                wk::export_cookies(&store, move |cookies| {
-                    let _ = p.send_event(AppEvent::VaultSessions {
-                        cookies,
-                        revoke: None,
+            s.note(&self.backend, "signed_out", &[&site]);
+            s.sync(&self.backend, &self.cfg);
+            // Once WebKit has deleted them, trigger a fresh export for the logins panel.
+            let p = self.proxy.clone();
+            return self.backend.delete_cookies(
+                &gone,
+                Box::new(move || {
+                    let _ = p.send_event(AppEvent::Ipc {
+                        origin: UiOrigin::Panel,
+                        payload: "get-vault-sessions".into(),
                     });
-                });
-            });
+                }),
+            );
         }
         let mut last: HashMap<String, u64> = HashMap::new();
         for e in &s.data.history {
@@ -1874,17 +1739,19 @@ impl App {
                 std::cmp::Reverse(e["last_used"].as_u64().unwrap_or(0)),
             )
         });
-        if let Some(p) = &s.panel {
-            let _ = p.evaluate_script(&format!("setSessions({})", serde_json::Value::Array(list)));
+        if let Some(p) = s.panel {
+            self.backend.eval(p, &format!("setSessions({})", serde_json::Value::Array(list)));
         }
     }
 
     fn request_site_cookies(&mut self, clear: bool) {
-        let Some(s) = self.s.as_ref() else { return };
-        let p = self.ctx.proxy.clone();
-        wk::export_cookies(&s.store, move |cookies| {
+        if self.s.is_none() {
+            return;
+        }
+        let p = self.proxy.clone();
+        self.backend.export_cookies(Box::new(move |cookies| {
             let _ = p.send_event(AppEvent::SiteCookies { cookies, clear });
-        });
+        }));
     }
 
     /// Builds (or refreshes) the site-info popover for the active tab.
@@ -1898,21 +1765,24 @@ impl App {
                 .into_iter()
                 .partition(|c| cookie_for(&host, &c.domain));
             s.dirty = true;
-            let p = self.ctx.proxy.clone();
+            let p = self.proxy.clone();
             let rest = RefCell::new(Some(rest));
-            return wk::delete_cookies(&s.store, &site, move || {
-                if let Some(cookies) = rest.take() {
-                    let _ = p.send_event(AppEvent::SiteCookies {
-                        cookies,
-                        clear: false,
-                    });
-                }
-            });
+            return self.backend.delete_cookies(
+                &site,
+                Box::new(move || {
+                    if let Some(cookies) = rest.take() {
+                        let _ = p.send_event(AppEvent::SiteCookies {
+                            cookies,
+                            clear: false,
+                        });
+                    }
+                }),
+            );
         }
         let (certs, errors) = s
             .view()
             .filter(|_| url.starts_with("https:"))
-            .and_then(wk::cert_chain)
+            .and_then(|v| self.backend.cert_chain(v))
             .map_or((Vec::new(), Vec::new()), |(chain, errors)| {
                 (
                     chain.iter().filter_map(|d| cert::summarize(d)).collect(),
@@ -1930,23 +1800,25 @@ impl App {
             "allowed": self.cfg.allowed(&host),
             "tls": s.cur().map_or("", |t| t.tls),
         });
-        if let Some(v) = &s.site {
-            let _ = v.evaluate_script(&format!("update({data})"));
+        if let Some(v) = s.site {
+            self.backend.eval(v, &format!("update({data})"));
             return;
         }
         let html = include_str!("siteinfo.html")
             .replace("/*DATA*/", &data.to_string().replace("</", "<\\/"));
         let h = if s.site_h > 0.0 { s.site_h } else { 260.0 };
-        s.site = self
-            .ctx
-            .ui_view(UiOrigin::SiteInfo, &html, site_rect(&self.ctx.window, s.site_x, h));
+        let rect = site_rect(self.backend.window(), s.site_x, h);
+        let view = self.ui_view(UiOrigin::SiteInfo, &html, rect);
+        if let Some(s) = self.s.as_mut() {
+            s.site = view;
+        }
     }
 
     fn download_ask(&mut self, key: u32, tab: Option<u32>, url: String, name: &str) {
         let Some(s) = self.s.as_mut() else {
-            return wk::decide_download(key, false, &url, None);
+            return self.backend.decide_download(key, false, &url, None);
         };
-        let id = self.ctx.next();
+        let id = self.backend.next_tab_id();
         let name = download::sanitize(name);
         let risk = download::risk(&name);
         s.asks.push(Ask {
@@ -1961,7 +1833,7 @@ impl App {
             self.resize();
         }
         if let Some(s) = &self.s {
-            s.sync(&self.cfg);
+            s.sync(&self.backend, &self.cfg);
         }
     }
 
@@ -1983,9 +1855,9 @@ impl App {
             s.data.downloads.remove(i);
         }
         s.dirty = true;
-        s.note("downloading_prefix", &[&name]);
-        s.sync(&self.cfg);
-        s.refresh_panel(&self.cfg);
+        s.note(&self.backend, "downloading_prefix", &[&name]);
+        s.sync(&self.backend, &self.cfg);
+        s.refresh_panel(&self.backend, &self.cfg);
     }
 
     fn download_done(&mut self, url: &str, ok: bool) {
@@ -2005,9 +1877,9 @@ impl App {
         }
         let name = d.path.rsplit('/').next().unwrap_or("").to_string();
         s.dirty = true;
-        s.note(if ok { "download_complete" } else { "download_failed" }, &[&name]);
-        s.sync(&self.cfg);
-        s.refresh_panel(&self.cfg);
+        s.note(&self.backend, if ok { "download_complete" } else { "download_failed" }, &[&name]);
+        s.sync(&self.backend, &self.cfg);
+        s.refresh_panel(&self.backend, &self.cfg);
     }
 
     fn quit(&mut self) {
@@ -2034,10 +1906,10 @@ impl App {
             return;
         }
         s.saving = true;
-        let (p, token, epoch) = (self.ctx.proxy.clone(), s.token, s.cookie_epoch);
-        wk::export_cookies(&s.store, move |c| {
+        let (p, token, epoch) = (self.proxy.clone(), s.token, s.cookie_epoch);
+        self.backend.export_cookies(Box::new(move |c| {
             let _ = p.send_event(AppEvent::Cookies(c, after, token, epoch));
-        });
+        }));
     }
 
     fn saved(&mut self, cookies: Vec<CookieRec>, after: SaveFollowUp, token: u64, epoch: u64) {
@@ -2084,19 +1956,21 @@ impl App {
             SaveFollowUp::Quit => self.exit = true,
             SaveFollowUp::Lock => {
                 self.restore_by = None;
-                if let Some(s) = self.s.take() {
+                if let Some(mut s) = self.s.take() {
                     for a in &s.asks {
-                        wk::decide_download(a.key, false, &a.url, None);
+                        self.backend.decide_download(a.key, false, &a.url, None);
                     }
-                    wk::clear_store(&s.store, || {});
-                    for store in s.containers.values() {
-                        wk::clear_store(store, || {});
-                        wk::drop_container_store(store);
+                    s.close_panel(&mut self.backend);
+                    for t in &mut s.tabs {
+                        t.drop_view(&mut self.backend);
                     }
+                    self.backend.destroy_view(s.toolbar);
+                    self.backend.drop_default_store();
+                    self.backend.drop_all_containers();
                 }
                 // Don't reveal the chosen theme (or anything else) while locked.
                 self.cfg = Settings::default();
-                wk::set_theme(&self.ctx.window, None);
+                self.backend.set_theme(None);
                 self.show_lock();
             }
         }
@@ -2111,13 +1985,13 @@ impl App {
         }
         let Some(s) = self.s.as_ref() else { return };
         if open {
-            let _ = s.toolbar.focus();
-            s.eval("openFind()");
+            self.backend.focus(s.toolbar);
+            s.eval(&self.backend, "openFind()");
         } else {
-            s.eval("closeFind()");
+            s.eval(&self.backend, "closeFind()");
             if let Some(v) = s.view() {
-                let _ = v.evaluate_script("getSelection().removeAllRanges()");
-                let _ = v.focus();
+                self.backend.eval(v, "getSelection().removeAllRanges()");
+                self.backend.focus(v);
             }
         }
     }
@@ -2153,15 +2027,15 @@ impl App {
                     s.active = s.tab_idx(active).unwrap_or(0);
                     s.dirty = true;
                 }
-                s.sync(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
             }
-            "update-check" => update::check(self.ctx.proxy.clone(), true),
+            "update-check" => update::check(self.proxy.clone(), true),
             "update-show" => self.session_cmd("panel", "update"),
             "update-dismiss" => {
                 s.update_bar = false;
                 self.resize();
                 if let Some(s) = &self.s {
-                    s.sync(&self.cfg);
+                    s.sync(&self.backend, &self.cfg);
                 }
             }
             // The click is the explicit confirmation; the file is verified and only revealed.
@@ -2173,12 +2047,12 @@ impl App {
                     return;
                 };
                 if asset.sha256.is_none() {
-                    return s.note("installer_no_checksum", &[]);
+                    return s.note(&self.backend, "installer_no_checksum", &[]);
                 }
                 s.update_busy = true;
-                update::download(self.ctx.proxy.clone(), asset);
-                s.sync(&self.cfg);
-                s.refresh_panel(&self.cfg);
+                update::download(self.proxy.clone(), asset);
+                s.sync(&self.backend, &self.cfg);
+                s.refresh_panel(&self.backend, &self.cfg);
             }
             "select" => {
                 if let Some(i) = arg.parse().ok().and_then(|id| s.tab_idx(id)) {
@@ -2207,27 +2081,24 @@ impl App {
             // plain reload would only repeat the local page); a built-in page is rendered again.
             "reload" if s.cur().is_some_and(|t| t.tls_error || t.internal || t.crashed || t.net_error) => {
                 let i = s.active;
-                let page = s.internal(&s.tabs[i].url, &self.cfg);
+                let page = s.internal(&self.backend, &s.tabs[i].url, &self.cfg);
                 let t = &mut s.tabs[i];
                 t.crashed = false;
-                if let Some(v) = &t.view {
-                    let _ = match page {
-                        Some((_, html)) => {
-                            wk::load_internal(v, &html, INTERNAL_BASE);
-                            Ok(())
-                        }
-                        None => v.load_url(&t.url),
-                    };
+                if let Some(v) = t.view {
+                    match page {
+                        Some((_, html)) => self.backend.load_internal_html(v, &html, INTERNAL_BASE),
+                        None => self.backend.load_url(v, &t.url),
+                    }
                 }
             }
             "back" | "forward" | "reload" | "stop" => {
                 if let Some(v) = s.view() {
-                    let _ = match name {
-                        "back" => v.evaluate_script("history.back()"),
-                        "forward" => v.evaluate_script("history.forward()"),
-                        "reload" => v.reload(),
-                        _ => v.evaluate_script("window.stop()"),
-                    };
+                    match name {
+                        "back" => self.backend.eval(v, "history.back()"),
+                        "forward" => self.backend.eval(v, "history.forward()"),
+                        "reload" => self.backend.reload(v),
+                        _ => self.backend.eval(v, "window.stop()"),
+                    }
                 }
             }
             "home" => self.navigate(self.cfg.homepage.clone()),
@@ -2239,8 +2110,8 @@ impl App {
             "open" => self.navigate(arg.to_string()),
             "open-new" => self.open_tab(arg.to_string()),
             "location" => {
-                let _ = s.toolbar.focus();
-                s.eval("focusUrl()");
+                self.backend.focus(s.toolbar);
+                s.eval(&self.backend, "focusUrl()");
             }
             "zoom-in" | "zoom-out" | "zoom-reset" => {
                 let z = s.zoom;
@@ -2259,9 +2130,9 @@ impl App {
                     _ => self.cfg.zoom,
                 };
                 for v in s.loaded() {
-                    let _ = v.zoom(s.zoom);
+                    self.backend.zoom(v, s.zoom);
                 }
-                s.note("zoom_level", &[&(s.zoom * 100.0).round().to_string()]);
+                s.note(&self.backend, "zoom_level", &[&(s.zoom * 100.0).round().to_string()]);
             }
             "find" if arg.is_empty() => self.set_find(true),
             "find" => {
@@ -2273,17 +2144,18 @@ impl App {
                 let (Ok(r), Some(v)) = (serde_json::from_str::<Req>(arg), s.view()) else {
                     return;
                 };
-                let p = self.ctx.proxy.clone();
-                let _ = v.evaluate_script_with_callback(
+                let p = self.proxy.clone();
+                self.backend.eval_with_callback(
+                    v,
                     &format!("{FIND_JS}({},{})", js(&r.q), js(&r.dir)),
-                    move |res| {
+                    Box::new(move |res| {
                         let _ = p.send_event(AppEvent::FindResult(res));
-                    },
+                    }),
                 );
             }
             "find-next" | "find-prev" => {
                 if s.find_open {
-                    s.eval(&format!("findStep({})", name == "find-prev"));
+                    s.eval(&self.backend, &format!("findStep({})", name == "find-prev"));
                 } else {
                     self.set_find(true);
                 }
@@ -2297,57 +2169,61 @@ impl App {
                 let bms = &mut s.data.bookmarks;
                 if let Some(i) = bms.iter().position(|b| b.url == url) {
                     bms.remove(i);
-                    s.note("bookmark_removed", &[]);
+                    s.note(&self.backend, "bookmark_removed", &[]);
                 } else {
                     bms.push(Bookmark { url, title });
-                    s.note("bookmark_added", &[]);
+                    s.note(&self.backend, "bookmark_added", &[]);
                 }
                 s.dirty = true;
-                s.sync(&self.cfg);
-                s.refresh_panel(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
+                s.refresh_panel(&self.backend, &self.cfg);
             }
             "bm-del" => {
                 s.data.bookmarks.retain(|b| b.url != arg);
                 s.dirty = true;
-                s.sync(&self.cfg);
-                s.refresh_panel(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
+                s.refresh_panel(&self.backend, &self.cfg);
             }
             "hist-del" => {
                 if let Ok(time) = arg.parse::<u64>() {
                     s.data.history.retain(|e| e.time != time);
                     s.dirty = true;
-                    s.refresh_panel(&self.cfg);
+                    s.refresh_panel(&self.backend, &self.cfg);
                 }
             }
             "panel" => {
                 let arg = panel_section(arg);
-                s.site = None;
+                s.close_site(&mut self.backend);
                 if s.panel.is_some() && s.panel_section == arg {
-                    s.close_panel();
-                } else if let Some(p) = &s.panel {
-                    let _ = p.evaluate_script(&format!("show({})", js(arg)));
+                    s.close_panel(&mut self.backend);
+                    s.sync(&self.backend, &self.cfg);
+                } else if let Some(p) = s.panel {
+                    self.backend.eval(p, &format!("show({})", js(arg)));
                     s.panel_section = arg.to_string();
+                    s.sync(&self.backend, &self.cfg);
                 } else {
                     let data = s.panel_data(&self.cfg, arg).replace("</", "<\\/");
                     let html = include_str!("panel.html").replace("/*DATA*/", &data);
-                    s.panel = self
-                        .ctx
-                        .ui_view(UiOrigin::Panel, &html, content_rect(&self.ctx.window, s.top()));
-                    s.panel_section = arg.to_string();
+                    let rect = content_rect(self.backend.window(), s.top());
+                    let view = self.ui_view(UiOrigin::Panel, &html, rect);
+                    if let Some(s) = self.s.as_mut() {
+                        s.panel = view;
+                        s.panel_section = arg.to_string();
+                        s.sync(&self.backend, &self.cfg);
+                    }
                 }
-                s.sync(&self.cfg);
             }
             "panel-section" => {
                 s.panel_section = panel_section(arg).to_string();
-                s.sync(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
             }
             "panel-close" => {
                 if s.views_stale {
                     let active = s.active;
                     return self.activate(active); // closes the panel too
                 }
-                s.close_panel();
-                s.sync(&self.cfg);
+                s.close_panel(&mut self.backend);
+                s.sync(&self.backend, &self.cfg);
             }
             "set" => {
                 let (k, v) = arg.split_once('=').unwrap_or((arg, ""));
@@ -2355,29 +2231,28 @@ impl App {
                     return;
                 }
                 s.dirty = true;
-                let w = &self.ctx.window;
                 match k {
                     "theme" => {
-                        wk::set_theme(w, theme_of(&self.cfg.theme));
-                        let bg = bg_of(w);
-                        let _ = s.toolbar.set_background_color(bg);
-                        for v in s.loaded().chain(s.panel.as_ref()) {
-                            let _ = v.set_background_color(bg);
+                        self.backend.set_theme(theme_of(&self.cfg.theme));
+                        let bg = if self.backend.is_light_theme() { BG_LIGHT } else { BG_DARK };
+                        self.backend.set_background_color(s.toolbar, bg);
+                        for v in s.loaded().chain(s.panel) {
+                            self.backend.set_background_color(v, bg);
                         }
                     }
                     "zoom" => {
                         s.zoom = self.cfg.zoom;
                         for v in s.loaded() {
-                            let _ = v.zoom(s.zoom);
+                            self.backend.zoom(v, s.zoom);
                         }
                     }
                     "adblock" => {
-                        self.ctx.adblock.set(self.cfg.adblock);
-                        s.apply_rules_all(&self.cfg);
+                        self.backend.set_adblock_default(self.cfg.adblock);
+                        s.apply_rules_all(&self.backend, &self.cfg);
                     }
                     // Hidden tabs are unloaded now; the visible one is rebuilt when the panel closes.
                     "gamepad_enabled" => {
-                        s.sync(&self.cfg);
+                        s.sync(&self.backend, &self.cfg);
                         self.persist(SaveFollowUp::Nothing);
                         return self.shim_changed(false);
                     }
@@ -2394,11 +2269,11 @@ impl App {
                         } else {
                             Vec::new()
                         };
-                        refresh_rules(self.ctx.proxy.clone(), fetch, true);
+                        refresh_rules(self.proxy.clone(), fetch, true);
                     }
                     _ => {}
                 }
-                s.sync(&self.cfg);
+                s.sync(&self.backend, &self.cfg);
                 self.persist(SaveFollowUp::Nothing);
             }
             "adblock-update" => {
@@ -2407,15 +2282,15 @@ impl App {
                     .iter()
                     .filter(|s| s.enabled(easylist, hosts))
                     .collect();
-                s.note("adblock_lists_downloading", &[]);
-                refresh_rules(self.ctx.proxy.clone(), all, true);
+                s.note(&self.backend, "adblock_lists_downloading", &[]);
+                refresh_rules(self.proxy.clone(), all, true);
             }
             // Global switch; takes effect immediately on all loaded tabs.
             "toggle-adblock" => {
                 self.cfg.adblock = !self.cfg.adblock;
-                self.ctx.adblock.set(self.cfg.adblock);
-                s.apply_rules_all(&self.cfg);
-                s.note(if self.cfg.adblock { "adblock_enabled" } else { "adblock_disabled" }, &[]);
+                self.backend.set_adblock_default(self.cfg.adblock);
+                s.apply_rules_all(&self.backend, &self.cfg);
+                s.note(&self.backend, if self.cfg.adblock { "adblock_enabled" } else { "adblock_disabled" }, &[]);
                 s.dirty = true;
                 self.adblock_changed();
             }
@@ -2445,19 +2320,19 @@ impl App {
                         list.push(host.clone());
                         true
                     }
-                    None => return s.note("allowlist_full", &[]),
+                    None => return s.note(&self.backend, "allowlist_full", &[]),
                 };
-                s.apply_rules_all(&self.cfg);
+                s.apply_rules_all(&self.backend, &self.cfg);
                 for t in s.tabs.iter().filter(|t| {
                     t.view.is_some()
                         && (host_of(&t.url) == host
                             || host_of(&t.url).ends_with(&format!(".{host}")))
                 }) {
-                    if let Some(v) = &t.view {
-                        let _ = v.reload();
+                    if let Some(v) = t.view {
+                        self.backend.reload(v);
                     }
                 }
-                s.note(if allowed { "adblock_off_for_host" } else { "adblock_on_for_host" }, &[&host]);
+                s.note(&self.backend, if allowed { "adblock_off_for_host" } else { "adblock_on_for_host" }, &[&host]);
                 s.dirty = true;
                 self.adblock_changed();
             }
@@ -2467,13 +2342,13 @@ impl App {
                     "downloads" => s.data.downloads.retain(|d| d.state == "active"),
                     "cookies" => {
                         s.cookie_epoch += 1;
-                        wk::clear_store(&s.store, || {});
+                        self.backend.clear_default_store(Box::new(|| {}));
                         s.data.cookies.clear();
                     }
                     _ => return,
                 }
                 s.dirty = true;
-                s.refresh_panel(&self.cfg);
+                s.refresh_panel(&self.backend, &self.cfg);
             }
             // Downloads are never opened/executed, only shown in the file manager.
             "reveal-file" => {
@@ -2482,7 +2357,7 @@ impl App {
                     .iter()
                     .any(|d| d.path == arg && d.state == "done")
                 {
-                    wk::reveal(arg);
+                    self.backend.reveal_file(arg);
                 }
             }
             "dl-allow" | "dl-deny" => {
@@ -2497,13 +2372,13 @@ impl App {
                 let view = a
                     .tab
                     .and_then(|t| s.tab_idx(t))
-                    .and_then(|i| s.tabs[i].view.as_ref());
-                wk::decide_download(a.key, name == "dl-allow", &a.url, view);
+                    .and_then(|i| s.tabs[i].view);
+                self.backend.decide_download(a.key, name == "dl-allow", &a.url, view);
                 if s.asks.is_empty() {
                     self.resize();
                 }
                 if let Some(s) = &self.s {
-                    s.sync(&self.cfg);
+                    s.sync(&self.backend, &self.cfg);
                 }
             }
             "change-pw" => {
@@ -2537,13 +2412,13 @@ impl App {
                 };
                 r.old.zeroize();
                 r.new.zeroize();
-                if let Some(p) = &s.panel {
-                    let _ = p.evaluate_script(&format!("pwResult({ok},{})", js(&s.tr(msg, &[]))));
+                if let Some(p) = s.panel {
+                    self.backend.eval(p, &format!("pwResult({ok},{})", js(&s.tr(msg, &[]))));
                 }
             }
             "site-info" => {
                 // A click on the lock first blurs (closes) an open popover: treat as toggle.
-                if s.site.take().is_some() || s.site_closed.elapsed() < Duration::from_millis(300) {
+                if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
                 s.site_x = arg.parse().unwrap_or(150.0);
@@ -2556,7 +2431,7 @@ impl App {
                 let Some(host) = site_key(arg) else { return };
                 let list = if name == "site-gamepad" { &mut self.cfg.gamepad_sites } else { &mut self.cfg.webgl_off };
                 if !toggle_site(list, host) {
-                    return s.note("allowlist_full", &[]);
+                    return s.note(&self.backend, "allowlist_full", &[]);
                 }
                 s.dirty = true;
                 self.persist(SaveFollowUp::Nothing);
@@ -2564,57 +2439,67 @@ impl App {
             }
             "pip" => {
                 let Some(v) = s.view() else { return };
-                let p = self.ctx.proxy.clone();
-                wk::eval_isolated(v, PIP_JS, move |r| {
-                    let _ = p.send_event(AppEvent::Pip(r));
-                });
+                let p = self.proxy.clone();
+                self.backend.eval_isolated(
+                    v,
+                    PIP_JS,
+                    Box::new(move |r| {
+                        let _ = p.send_event(AppEvent::Pip(r));
+                    }),
+                );
             }
             // Right click on "+": container picker (same toggle rule as site-info).
             "container-menu" => {
-                if s.site.take().is_some() || s.site_closed.elapsed() < Duration::from_millis(300) {
+                if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
                 s.site_x = arg.parse().unwrap_or(0.0);
                 let h = if s.site_h > 0.0 { s.site_h } else { 240.0 };
+                let rect = site_rect(self.backend.window(), s.site_x, h);
                 s.shield_open = false;
-                s.site = self.ctx.ui_view(UiOrigin::Containers, include_str!("containers.html"), site_rect(&self.ctx.window, s.site_x, h));
+                let view = self.ui_view(UiOrigin::Containers, include_str!("containers.html"), rect);
+                if let Some(s) = self.s.as_mut() {
+                    s.site = view;
+                }
             }
             "new-tab-container" => {
                 let Some(c) = Container::parse(arg) else { return };
-                s.site = None;
+                s.close_site(&mut self.backend);
                 self.open_tab_in(self.cfg.homepage.clone(), c);
             }
             // Gamepad chip: what the page asked for and what it got (same toggle rule as site-info).
             "gamepad-open" => {
-                if s.site.take().is_some() || s.site_closed.elapsed() < Duration::from_millis(300) {
+                if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
                 s.site_x = arg.parse().unwrap_or(0.0);
                 self.gamepad_popover();
             }
             "gamepad-diag" => {
-                s.site = None;
+                s.close_site(&mut self.backend);
                 self.open_tab(GAMEPAD_URL.into());
             }
             // Shield popover: blocked counts and the per-site switch (same toggle rule as site-info).
             "shield-open" => {
-                if s.site.take().is_some() || s.site_closed.elapsed() < Duration::from_millis(300) {
+                if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
                 s.site_x = arg.parse().unwrap_or(0.0);
-                let data = s.shield_data(&self.cfg).to_string().replace("</", "<\\/");
+                let data = s.shield_data(&self.backend, &self.cfg).to_string().replace("</", "<\\/");
                 let html = include_str!("shield.html").replace("/*DATA*/", &data);
                 let h = if s.site_h > 0.0 { s.site_h } else { 300.0 };
-                s.site = self
-                    .ctx
-                    .ui_view(UiOrigin::Shield, &html, site_rect(&self.ctx.window, s.site_x, h));
-                s.shield_open = true;
+                let rect = site_rect(self.backend.window(), s.site_x, h);
+                let view = self.ui_view(UiOrigin::Shield, &html, rect);
+                if let Some(s) = self.s.as_mut() {
+                    s.site = view;
+                    s.shield_open = true;
+                }
             }
-            "get-adblock-stats" => s.push_shield(&self.cfg),
+            "get-adblock-stats" => s.push_shield(&self.backend, &self.cfg),
             "site-clear" => self.request_site_cookies(true),
             "get-vault-sessions" => self.request_sessions(None),
-            "get-default-browser-status" => default_browser::query(self.ctx.proxy.clone(), false),
-            "set-as-default-browser" => default_browser::query(self.ctx.proxy.clone(), true),
+            "get-default-browser-status" => default_browser::query(self.proxy.clone(), false),
+            "set-as-default-browser" => default_browser::query(self.proxy.clone(), true),
             // UI language: vault setting + plain copy for the lock screen, then every open UI
             // view re-renders its text without reloading.
             "set-language" => {
@@ -2622,15 +2507,16 @@ impl App {
                     return;
                 }
                 settings::store_language(&self.cfg.language);
-                self.ctx.lang.borrow_mut().clone_from(&self.cfg.language);
+                self.lang.clone_from(&self.cfg.language);
+                s.lang.clone_from(&self.cfg.language);
                 let script = format!("setLanguage({})", js(&self.cfg.language));
-                for v in std::iter::once(&s.toolbar).chain(s.panel.as_ref()).chain(s.site.as_ref()) {
-                    let _ = v.evaluate_script(&script);
+                for v in std::iter::once(s.toolbar).chain(s.panel).chain(s.site) {
+                    self.backend.eval(v, &script);
                 }
                 // Built-in pages have no script: render them again in the new language.
                 for t in s.tabs.iter().filter(|t| t.internal) {
-                    if let (Some(v), Some((_, html))) = (&t.view, s.internal(&t.url, &self.cfg)) {
-                        wk::load_internal(v, &html, INTERNAL_BASE);
+                    if let (Some(v), Some((_, html))) = (t.view, s.internal(&self.backend, &t.url, &self.cfg)) {
+                        self.backend.load_internal_html(v, &html, INTERNAL_BASE);
                     }
                 }
                 s.dirty = true;
@@ -2647,18 +2533,18 @@ impl App {
                 }
             }
             "site-close" => {
-                if s.site.take().is_some() {
+                if s.close_site(&mut self.backend) {
                     s.site_closed = Instant::now();
                 }
             }
             "site-size" => {
                 s.site_h = arg.parse::<f64>().unwrap_or(0.0).clamp(80.0, 640.0);
-                if let Some(v) = &s.site {
-                    wk::set_bounds(v, site_rect(&self.ctx.window, s.site_x, s.site_h));
+                if let Some(v) = s.site {
+                    self.backend.set_bounds(v, site_rect(self.backend.window(), s.site_x, s.site_h));
                 }
             }
             "site-settings" => {
-                s.site = None;
+                s.close_site(&mut self.backend);
                 self.session_cmd("panel", "settings");
             }
             "lock" => self.persist(SaveFollowUp::Lock),
@@ -2730,12 +2616,12 @@ fn blocks(cfg: &Settings, url: &str) -> bool {
 }
 
 /// Applies the content blocker for `url` to the tab's view; skips no-op updates.
-fn apply_rules(cfg: &Settings, t: &mut Tab, url: &str) {
+fn apply_rules<B: WebViewBackend>(backend: &B, cfg: &Settings, t: &mut Tab, url: &str) {
     let on = blocks(cfg, url);
-    if let Some(v) = &t.view
+    if let Some(v) = t.view
         && t.blocking != Some(on)
     {
-        wk::set_rules(v, on);
+        backend.set_content_rules(v, on);
         t.blocking = Some(on);
     }
 }
@@ -2749,14 +2635,6 @@ pub fn theme_of(name: &str) -> Option<Theme> {
         "dark" => Some(Theme::Dark),
         "light" => Some(Theme::Light),
         _ => None,
-    }
-}
-
-fn bg_of(window: &Window) -> RGBA {
-    if wk::is_light(window) {
-        BG_LIGHT
-    } else {
-        BG_DARK
     }
 }
 

@@ -10,12 +10,11 @@ use zeroize::Zeroizing;
 pub struct SecretString(Zeroizing<String>);
 
 impl SecretString {
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(s: String) -> Self {
         Self(Zeroizing::new(s))
     }
 
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -46,6 +45,7 @@ pub enum TlsState {
     /// Certificate validated by WebKit, no insecure subresources.
     Secure,
     /// Valid certificate, but HTTP content on the page.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Mixed,
     /// No validated certificate (certificate errors, or not HTTPS).
     Unverified,
@@ -86,6 +86,7 @@ impl Container {
         }
     }
 
+    #[cfg(test)]
     pub fn parse(s: &str) -> Option<Self> {
         if s == "default" {
             return Some(Self::Default);
@@ -201,7 +202,6 @@ impl SaveFollowUp {
 }
 
 /// Typed commands dispatched from internal UI (`window.crowBridge.send`) and keyboard/menu shortcuts.
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum AppCommand {
@@ -367,10 +367,28 @@ pub enum AppCommand {
 }
 
 impl UiOrigin {
+    /// Route slug under `crow://ui/<route>` for internal UI surfaces.
+    pub fn route(self) -> Option<&'static str> {
+        Some(match self {
+            Self::SystemMenu => return None,
+            Self::Lock => "lock",
+            Self::Toolbar => "toolbar",
+            Self::Panel => "panel",
+            Self::SiteInfo => "siteinfo",
+            Self::Shield => "shield",
+            Self::Containers => "containers",
+            Self::GamepadInfo => "gamepadinfo",
+        })
+    }
+
+    /// Canonical `crow://ui/<route>` URL for this UI origin.
+    pub fn url(self) -> Option<String> {
+        self.route().map(|r| format!("crow://ui/{r}"))
+    }
+
     /// Strict per-origin command authorization matrix.
     /// Ensures low-privilege popovers (e.g. `Shield`, `Containers`) or the lock screen
     /// can never execute unrelated privileged commands (such as `ChangePassword` or `ClearData`).
-    #[allow(dead_code)]
     pub fn allows(self, cmd: &AppCommand) -> bool {
         match self {
             Self::SystemMenu => matches!(
@@ -498,7 +516,6 @@ impl UiOrigin {
 
 impl AppCommand {
     /// Maps native menu bar IDs (macOS `muda`) and GTK shortcut strings (Linux) to `AppCommand`.
-    #[allow(dead_code)]
     pub fn from_shortcut(id: &str) -> Option<Self> {
         let (name, arg) = id.split_once(':').unwrap_or((id, ""));
         Some(match name {
@@ -593,12 +610,15 @@ pub enum AppEvent {
     RulesOff(&'static str),
     RulesReady,
     /// Content blocker blocked loads (collected via backend).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Blocked,
     /// Live cookies for the logins panel; `revoke` = delete this site's cookies first.
     VaultSessions {
         cookies: Vec<CookieRec>,
         revoke: Option<String>,
     },
+    /// Triggers a fresh logins-panel export after revoking a site's cookies.
+    RefreshVaultSessions,
     /// A tab's page entered/left element fullscreen (Linux; macOS uses WebKit's own window).
     Fullscreen {
         tab: TabId,
@@ -694,6 +714,92 @@ mod tests {
 
         let cmd: AppCommand = serde_json::from_str(r#"{"cmd":"new-tab"}"#).unwrap();
         assert!(matches!(cmd, AppCommand::NewTab { container: Container::Default }));
+    }
+
+    #[test]
+    fn ui_origin_routes_and_urls_are_isolated() {
+        assert_eq!(UiOrigin::SystemMenu.route(), None);
+        assert_eq!(UiOrigin::Lock.url().as_deref(), Some("crow://ui/lock"));
+        assert_eq!(UiOrigin::Toolbar.url().as_deref(), Some("crow://ui/toolbar"));
+        assert_eq!(UiOrigin::Panel.url().as_deref(), Some("crow://ui/panel"));
+        assert_eq!(UiOrigin::SiteInfo.url().as_deref(), Some("crow://ui/siteinfo"));
+        assert_eq!(UiOrigin::Shield.url().as_deref(), Some("crow://ui/shield"));
+        assert_eq!(UiOrigin::Containers.url().as_deref(), Some("crow://ui/containers"));
+        assert_eq!(UiOrigin::GamepadInfo.url().as_deref(), Some("crow://ui/gamepadinfo"));
+    }
+
+    #[test]
+    fn all_ui_bridge_payloads_deserialize_and_pass_origin_acl() {
+        let cases: &[(UiOrigin, &str)] = &[
+            (UiOrigin::Lock, r#"{"cmd":"drag-window"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"minimize-window"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"toggle-maximize-window"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"quit"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"create-vault","password":"secret123"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"unlock-vault","password":"secret123"}"#),
+            (UiOrigin::Lock, r#"{"cmd":"reset-vault"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"new-tab"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"close-tab","id":3}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"select-tab","id":3}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"move-tab","id":3,"to":0}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"navigate-input","input":"https://example.com"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"toggle-panel","section":"logins"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"open-site-info","x":120}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"open-shield-popover","x":400}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"open-container-menu","x":250}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"open-gamepad-popover","x":350}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"download-decision","id":5,"allow":true}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"find-query","q":"crow","dir":"next"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"close-find"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"toggle-pip"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"show-update-panel"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"dismiss-update-bar"}"#),
+            (UiOrigin::Toolbar, r#"{"cmd":"download-update"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"open-url","url":"https://example.com","new_tab":true}"#),
+            (UiOrigin::Panel, r#"{"cmd":"switch-panel-section","section":"history"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"close-panel"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"set-setting","key":"theme","value":"dark"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"set-language","code":"sk"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"get-default-browser-status"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"set-as-default-browser"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"toggle-adblock-site","host":"example.com"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"update-adblock-lists"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"delete-bookmark","url":"https://example.com"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"delete-history-item","time":12345}"#),
+            (UiOrigin::Panel, r#"{"cmd":"clear-data","target":"cookies"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"reveal-downloaded-file","path":"/tmp/a.txt"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"get-vault-sessions"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"revoke-vault-session","site":"example.com"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"change-password","old":"oldpass123","new":"newpass123"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"lock-vault"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"check-updates"}"#),
+            (UiOrigin::Panel, r#"{"cmd":"download-update"}"#),
+            (UiOrigin::SiteInfo, r#"{"cmd":"clear-site-cookies"}"#),
+            (UiOrigin::SiteInfo, r#"{"cmd":"toggle-adblock-site","host":"example.com"}"#),
+            (UiOrigin::SiteInfo, r#"{"cmd":"open-settings-from-popover"}"#),
+            (UiOrigin::SiteInfo, r#"{"cmd":"resize-popover","height":320}"#),
+            (UiOrigin::SiteInfo, r#"{"cmd":"close-popover"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"toggle-adblock-global"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"toggle-adblock-site","host":"example.com"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"toggle-site-gamepad","host":"example.com"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"toggle-site-webgl","host":"example.com"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"open-settings-from-popover"}"#),
+            (UiOrigin::Shield, r#"{"cmd":"resize-popover","height":290}"#),
+            (UiOrigin::Shield, r#"{"cmd":"close-popover"}"#),
+            (UiOrigin::Containers, r#"{"cmd":"new-tab","container":"work"}"#),
+            (UiOrigin::Containers, r#"{"cmd":"resize-popover","height":240}"#),
+            (UiOrigin::Containers, r#"{"cmd":"close-popover"}"#),
+            (UiOrigin::GamepadInfo, r#"{"cmd":"open-gamepad-diagnostics"}"#),
+            (UiOrigin::GamepadInfo, r#"{"cmd":"open-settings-from-popover"}"#),
+            (UiOrigin::GamepadInfo, r#"{"cmd":"resize-popover","height":260}"#),
+            (UiOrigin::GamepadInfo, r#"{"cmd":"close-popover"}"#),
+        ];
+        for (origin, raw) in cases {
+            let cmd: AppCommand = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert!(origin.allows(&cmd), "{origin:?} should allow {cmd:?}");
+        }
+        assert_eq!(Container::parse("work"), Some(Container::Work));
     }
 
     #[test]

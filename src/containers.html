@@ -29,7 +29,7 @@
 <div id="card"></div>
 <script>
   // Container picker under "+": each container is its own in-memory cookie/storage jar.
-  const send = (m) => window.ipc.postMessage(m);
+  const send = (cmd) => window.crowBridge.send(cmd);
   const card = document.getElementById('card');
   const items = [['default', '', 'ct_default', 'ct_default_desc'], ['personal', 'personal', 'ct_personal', 'ct_personal_desc'],
                  ['work', 'work', 'ct_work', 'ct_work_desc'], ['isolated', 'isolated', 'ct_isolated', 'ct_isolated_desc']];
@@ -43,14 +43,14 @@
       const d = document.createElement('div'); d.className = 'sub'; d.textContent = t(desc);
       text.append(n, d);
       b.append(dot, text);
-      b.onclick = () => send('new-tab-container:' + key);
+      b.onclick = () => send({ cmd: 'new-tab', container: key });
       return b;
     }));
-    requestAnimationFrame(() => send('site-size:' + Math.ceil(document.body.scrollHeight)));
+    requestAnimationFrame(() => send({ cmd: 'resize-popover', height: Math.ceil(document.body.scrollHeight) }));
   }
   window.onLanguage = () => render();
-  document.onkeydown = (e) => { if (e.key === 'Escape') send('site-close'); };
-  window.onblur = () => send('site-close');
+  document.onkeydown = (e) => { if (e.key === 'Escape') send({ cmd: 'close-popover' }); };
+  window.onblur = () => send({ cmd: 'close-popover' });
   render();
 </script>
 </body>

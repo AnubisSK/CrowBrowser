@@ -3,7 +3,10 @@
 //! Linux counterpart: `wk_gtk.rs` (same API).
 
 use crate::{
-    backend::{BackendError, TabViewSpec, UiViewSpec, WebViewBackend, is_allowed_tab_url},
+    backend::{
+        BackendError, TabViewSpec, UI_CSP_HEADER, UiViewSpec, WebViewBackend, is_allowed_tab_url,
+        is_allowed_ui_url, prepare_ui_html,
+    },
     download,
     protocol::{AppEvent, Container, TabId, TlsState, ViewId},
     vault::CookieRec,
@@ -31,11 +34,13 @@ use objc2::{
     sel,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::c_void,
     ptr::NonNull,
     rc::Rc,
+    sync::Arc,
 };
 use tao::window::{Theme, Window};
 use wry::{
@@ -771,11 +776,6 @@ fn is_light(window: &Window) -> bool {
     window.theme() == Theme::Light
 }
 
-/// Browser-UI HTML is written for macOS; nothing to adapt.
-fn ui_html(html: String) -> String {
-    html
-}
-
 /// Download handler gate: true only once per user-approved URL.
 fn take_approved(url: &str) -> bool {
     APPROVED.with(|a| {
@@ -1091,11 +1091,35 @@ impl WebViewBackend for MacOsBackend {
     fn create_ui_view(&mut self, spec: UiViewSpec) -> Result<ViewId, BackendError> {
         let p = self.shared.proxy.clone();
         let origin = spec.origin;
+        let route = origin.route().expect("UI origin must have a crow://ui route");
+        let expected_url = format!("crow://ui/{route}");
+        let expected_nav = expected_url.clone();
+        let doc = Arc::new(prepare_ui_html(&spec.html, "macos", false).into_bytes());
         let b = ui_builder()
-            .with_html(ui_html(spec.html))
+            .with_custom_protocol("crow".into(), move |_id, req| {
+                let ok = req.uri().host() == Some("ui")
+                    && req.uri().path().trim_matches('/') == route;
+                if ok {
+                    wry::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .header("Content-Security-Policy", UI_CSP_HEADER)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Cache-Control", "no-store")
+                        .body(Cow::Owned((*doc).clone()))
+                        .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(b"")))
+                } else {
+                    wry::http::Response::builder()
+                        .status(404)
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .body(Cow::Borrowed(&b"Not Found"[..]))
+                        .unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(b"")))
+                }
+            })
+            .with_url(&expected_url)
             .with_background_color(spec.background)
             .with_focused(spec.focused)
-            .with_navigation_handler(|url| url == "about:blank")
+            .with_navigation_handler(move |url| is_allowed_ui_url(&url, &expected_nav))
             .with_ipc_handler(move |req| {
                 let _ = p.send_event(AppEvent::Ipc {
                     origin,

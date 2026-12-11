@@ -22,6 +22,27 @@ pub type PlatformBackend = crate::wk::LinuxGtkBackend;
 /// Backend creation error (thin alias over `wry::Error`).
 pub type BackendError = wry::Error;
 
+/// Strict HTTP Content-Security-Policy header for all internal `crow://ui/*` surfaces.
+/// Preserves `'unsafe-inline'` for inline styles/scripts so toolbar/panel rendering stays intact
+/// while completely blocking external loads, framing, base-URI hijacking, and form exfiltration.
+pub const UI_CSP_HEADER: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// Matching `<meta http-equiv="Content-Security-Policy">` defense-in-depth value (without
+/// `frame-ancestors`, which browsers enforce via HTTP header and ignore in `<meta>`).
+pub const UI_CSP_META: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'";
+
+/// Injects the defense-in-depth CSP `<meta>` and the frozen unified `window.crowBridge`
+/// bootstrap script into `<head>` before `i18n.js` and the page's own script.
+pub fn prepare_ui_html(html: &str, platform: &str, native_decorations: bool) -> String {
+    let bridge = format!(
+        "(function(){{'use strict';const env=Object.freeze({{platform:{platform:?},nativeDecorations:{native_decorations}}});const send=(cmd)=>window.ipc.postMessage(JSON.stringify(cmd));window.crowBridge=Object.freeze({{send,env}});}})();"
+    );
+    let inject = format!(
+        "<head><meta http-equiv=\"Content-Security-Policy\" content=\"{UI_CSP_META}\"><script>{bridge}</script>"
+    );
+    html.replacen("<head>", &inject, 1)
+}
+
 /// Specification for creating a tab WebView (ephemeral, no IPC bridge).
 pub struct TabViewSpec {
     pub tab_id: TabId,
@@ -32,7 +53,7 @@ pub struct TabViewSpec {
     pub adblock: bool,
 }
 
-/// Specification for creating an internal UI WebView (isolated context + IPC bridge).
+/// Specification for creating an internal UI WebView (isolated `crow://ui/*` context + IPC bridge).
 pub struct UiViewSpec {
     pub origin: UiOrigin,
     pub html: String,
@@ -59,6 +80,12 @@ pub fn is_allowed_tab_url(url: &str) -> bool {
         "mailto:",
     ];
     ALLOWED.iter().any(|scheme| lower.starts_with(scheme))
+}
+
+/// Navigation guard for internal UI WebViews: only the exact `crow://ui/<route>` URL
+/// assigned to that UI surface is permitted.
+pub fn is_allowed_ui_url(url: &str, expected: &str) -> bool {
+    url.trim_end_matches('/') == expected
 }
 
 /// Unified interface implemented by both `MacOsBackend` (`wk.rs`) and `LinuxGtkBackend` (`wk_gtk.rs`).
@@ -153,5 +180,28 @@ mod tests {
         assert!(!is_allowed_tab_url("javascript:alert(1)"));
         assert!(!is_allowed_tab_url("vbscript:msgbox(1)"));
         assert!(!is_allowed_tab_url("smb://evil.local/share"));
+    }
+
+    #[test]
+    fn ui_navigation_guard_allows_only_exact_route() {
+        assert!(is_allowed_ui_url("crow://ui/toolbar", "crow://ui/toolbar"));
+        assert!(is_allowed_ui_url("crow://ui/toolbar/", "crow://ui/toolbar"));
+        assert!(!is_allowed_ui_url("crow://ui/panel", "crow://ui/toolbar"));
+        assert!(!is_allowed_ui_url("https://example.com", "crow://ui/toolbar"));
+        assert!(!is_allowed_ui_url("about:blank", "crow://ui/toolbar"));
+    }
+
+    #[test]
+    fn prepare_ui_html_injects_csp_and_frozen_bridge_before_scripts() {
+        let html = "<!doctype html><html><head><script>i18n()</script></head><body></body></html>";
+        let out = prepare_ui_html(html, "linux", false);
+        let bridge_idx = out.find("window.crowBridge=Object.freeze").unwrap();
+        let i18n_idx = out.find("i18n()").unwrap();
+        assert!(bridge_idx < i18n_idx);
+        assert!(out.contains("Content-Security-Policy"));
+        assert!(out.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(out.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(out.contains("platform:\"linux\""));
+        assert!(out.contains("nativeDecorations:false"));
     }
 }

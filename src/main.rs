@@ -12,6 +12,7 @@
 
 mod adblock;
 mod app;
+mod backend;
 mod cert;
 mod default_browser;
 mod download;
@@ -25,6 +26,7 @@ mod vault;
 mod wk;
 
 use app::App;
+use backend::PlatformBackend;
 use mimalloc::MiMalloc;
 #[cfg(target_os = "macos")]
 use muda::{
@@ -108,7 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let mut app = App::new(window, event_loop.create_proxy());
+    let backend = PlatformBackend::new(window, event_loop.create_proxy());
+    let mut app = App::new(backend, event_loop.create_proxy());
     if !urls.is_empty() {
         app.handle(AppEvent::OpenUrls(urls));
     }

@@ -50,7 +50,7 @@
 <div id="card"></div>
 <script>
   let D = /*DATA*/;
-  const send = (m) => window.ipc.postMessage(m);
+  const send = (cmd) => window.crowBridge.send(cmd);
   const card = document.getElementById('card');
 
   function h(tag, props = {}, ...kids) {
@@ -88,8 +88,8 @@
     const on = D.is_enabled && !D.allowed;
     const sw = h('div', { class: 'sw' + (on ? ' on' : '') + (D.host || !D.is_enabled ? '' : ' dis'), role: 'switch', title: t(on ? 'disable_for_site' : 'enable') });
     sw.onclick = () => {
-      if (!D.is_enabled) send('toggle-adblock');
-      else if (D.host) send('adblock-allow:' + D.host);
+      if (!D.is_enabled) send({ cmd: 'toggle-adblock-global' });
+      else if (D.host) send({ cmd: 'toggle-adblock-site', host: D.host });
     };
     const state = t(!D.is_enabled ? 'blocking_off_everywhere' : D.allowed ? 'off_for_site' : 'blocking_active');
     const out = [h('header', { class: on ? 'on' : '' }, shield(),
@@ -108,25 +108,25 @@
     if (D.host) {
       const row = (title, state, on, cmd) => {
         const sw = h('div', { class: 'sw' + (on ? ' on' : ''), role: 'switch' });
-        sw.onclick = () => send(cmd + ':' + D.host);
+        sw.onclick = () => send({ cmd, host: D.host });
         return h('div', { class: 'row' }, h('div', { class: 'who' }, h('div', { class: 'host' }, title), h('div', { class: 'state' }, state)), sw);
       };
       out.push(h('div', { class: 'site' },
-        row(t('sh_pad_site'), D.gamepad_api ? t(D.pad_read ? 'sh_pad_read' : 'gp_state') : t('sh_pad_off'), D.gamepad_api, 'site-gamepad'),
-        row(t('sh_webgl_site'), D.webgl ? t('sh_webgl_on') : t('sh_webgl_off', D.gl_blocks), D.webgl, 'site-webgl')));
+        row(t('sh_pad_site'), D.gamepad_api ? t(D.pad_read ? 'sh_pad_read' : 'gp_state') : t('sh_pad_off'), D.gamepad_api, 'toggle-site-gamepad'),
+        row(t('sh_webgl_site'), D.webgl ? t('sh_webgl_on') : t('sh_webgl_off', D.gl_blocks), D.webgl, 'toggle-site-webgl')));
     }
     out.push(h('footer', {},
-      h('button', { class: 'btn', onclick: () => send('toggle-adblock') }, t(D.is_enabled ? 'disable_everywhere' : 'enable_everywhere')),
+      h('button', { class: 'btn', onclick: () => send({ cmd: 'toggle-adblock-global' }) }, t(D.is_enabled ? 'disable_everywhere' : 'enable_everywhere')),
       h('div', { class: 'spacer' }),
-      h('button', { class: 'btn', onclick: () => send('site-settings') }, t('settings'))));
+      h('button', { class: 'btn', onclick: () => send({ cmd: 'open-settings-from-popover' }) }, t('settings'))));
     card.replaceChildren(...out);
-    requestAnimationFrame(() => send('site-size:' + Math.ceil(document.body.scrollHeight)));
+    requestAnimationFrame(() => send({ cmd: 'resize-popover', height: Math.ceil(document.body.scrollHeight) }));
   }
   function update(d) { D = d; render(); }
   window.onLanguage = () => render();
 
-  document.onkeydown = (e) => { if (e.key === 'Escape') send('site-close'); };
-  window.onblur = () => send('site-close');
+  document.onkeydown = (e) => { if (e.key === 'Escape') send({ cmd: 'close-popover' }); };
+  window.onblur = () => send({ cmd: 'close-popover' });
   render();
 </script>
 </body>

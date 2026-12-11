@@ -46,9 +46,9 @@
 </head>
 <body>
   <div id="lights">
-    <span class="c" data-c="win-close"><svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6"/></svg></span>
-    <span class="m" data-c="win-min"><svg viewBox="0 0 10 10"><path d="M1.5 5h7"/></svg></span>
-    <span class="x" data-c="win-max"><svg viewBox="0 0 10 10"><path d="M5 1.5v7M1.5 5h7"/></svg></span>
+    <span class="c" data-c="quit"><svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6"/></svg></span>
+    <span class="m" data-c="minimize-window"><svg viewBox="0 0 10 10"><path d="M1.5 5h7"/></svg></span>
+    <span class="x" data-c="toggle-maximize-window"><svg viewBox="0 0 10 10"><path d="M5 1.5v7M1.5 5h7"/></svg></span>
   </div>
   <form class="card" id="card" autocomplete="off">
     <div class="logo">/*LOGO*/</div>
@@ -64,14 +64,14 @@
 <script>
   const MODE = /*MODE*/;
   const $ = (id) => document.getElementById(id);
-  const send = (m) => window.ipc.postMessage(m);
+  const send = (cmd) => window.crowBridge.send(cmd);
   // Window drag: plain left press on the empty strip itself, never on controls; the default
   // (focus/selection) is suppressed so WebKit does not handle the same press too. A double click
   // keeps its own meaning instead of starting a second drag.
   const dragOn = (el, ok) => el.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || e.detail > 1 || !ok(e) || e.target.closest('button, input, .tab, .no-drag')) return;
     e.preventDefault();
-    send('drag');
+    send({ cmd: 'drag-window' });
   });
   const create = MODE === 'create';
 
@@ -85,7 +85,7 @@
 
   dragOn(document.body, (e) => e.target === document.body);
 
-  document.querySelectorAll('#lights span').forEach(l => l.onclick = () => send(l.dataset.c));
+  document.querySelectorAll('#lights span').forEach(l => l.onclick = () => send({ cmd: l.dataset.c }));
   dragOn($('lights'), (e) => e.target.id === 'lights');
   function setFocus(on) { document.body.classList.toggle('blurred', !on); }
 
@@ -101,7 +101,7 @@
     $('go').disabled = true;
     $('go').textContent = t(create ? 'creating' : 'unlocking');
     // let the label repaint before key derivation blocks the UI thread
-    setTimeout(() => send((create ? 'create:' : 'unlock:') + pw), 60);
+    setTimeout(() => send(create ? { cmd: 'create-vault', password: pw } : { cmd: 'unlock-vault', password: pw }), 60);
   };
 
   function fail(msg) {
@@ -120,7 +120,7 @@
       setTimeout(() => { reset.classList.remove('armed'); reset.textContent = t('forgot_password'); }, 4000);
       return;
     }
-    send('reset');
+    send({ cmd: 'reset-vault' });
   };
 </script>
 </body>

@@ -50,7 +50,7 @@
 <div id="card"></div>
 <script>
   let D = /*DATA*/;
-  const send = (m) => window.ipc.postMessage(m);
+  const send = (cmd) => window.crowBridge.send(cmd);
   const card = document.getElementById('card');
 
   function h(tag, props = {}, ...kids) {
@@ -84,7 +84,7 @@
     const leaf = D.certs[0];
     // "Secure" only when the engine validated the certificate (D.tls), never from the scheme.
     const bad = D.tls !== 'secure' || D.errors.length > 0 || (leaf && leaf.expired);
-    const out = [h('header', {}, h('div', { class: 'host', title: D.url }, D.host || D.url), h('button', { id: 'x', title: t('close') + ' (Esc)', onclick: () => send('site-close') }, '✕'))];
+    const out = [h('header', {}, h('div', { class: 'host', title: D.url }, D.host || D.url), h('button', { id: 'x', title: t('close') + ' (Esc)', onclick: () => send({ cmd: 'close-popover' }) }, '✕'))];
 
     const conn = h('div', { class: 'sec' });
     if (https && !bad) {
@@ -117,25 +117,25 @@
     if (http || https) {
       site.append(rowEl(I.cookie, '', t('site_data'),
         D.cookies ? t('cookie_count', D.cookies, D.host) : t('no_cookies_for', D.host),
-        D.cookies ? h('button', { class: 'btn danger', onclick: () => send('site-clear') }, t('clear_data')) : null));
+        D.cookies ? h('button', { class: 'btn danger', onclick: () => send({ cmd: 'clear-site-cookies' }) }, t('clear_data')) : null));
     }
     const on = D.adblock && !D.allowed;
     site.append(rowEl(I.shield, on ? 'ok' : '', t('adblock_full'),
       !D.adblock ? t('off_everywhere') : D.allowed ? t('off_for', D.host) : t('switch_on'),
       D.adblock && (http || https)
-        ? h('button', { class: 'btn', onclick: () => send('adblock-allow:' + D.host) }, t(D.allowed ? 'enable_here' : 'disable_here'))
-        : h('button', { class: 'btn', onclick: () => send('site-settings') }, t('settings'))));
+        ? h('button', { class: 'btn', onclick: () => send({ cmd: 'toggle-adblock-site', host: D.host }) }, t(D.allowed ? 'enable_here' : 'disable_here'))
+        : h('button', { class: 'btn', onclick: () => send({ cmd: 'open-settings-from-popover' }) }, t('settings'))));
     out.push(site);
     card.replaceChildren(...out);
     size();
   }
 
-  function size() { requestAnimationFrame(() => send('site-size:' + Math.ceil(document.body.scrollHeight))); }
+  function size() { requestAnimationFrame(() => send({ cmd: 'resize-popover', height: Math.ceil(document.body.scrollHeight) })); }
   function update(d) { D = d; render(); }
   window.onLanguage = () => render();
 
-  document.onkeydown = (e) => { if (e.key === 'Escape') send('site-close'); };
-  window.onblur = () => send('site-close');
+  document.onkeydown = (e) => { if (e.key === 'Escape') send({ cmd: 'close-popover' }); };
+  window.onblur = () => send({ cmd: 'close-popover' });
   render();
 </script>
 </body>

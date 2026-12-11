@@ -2,7 +2,10 @@
 //! content filters (same JSON rule format as Safari), downloads, window chrome and shortcuts.
 
 use crate::{
-    backend::{BackendError, TabViewSpec, UiViewSpec, WebViewBackend, is_allowed_tab_url},
+    backend::{
+        BackendError, TabViewSpec, UI_CSP_HEADER, UiViewSpec, WebViewBackend, is_allowed_tab_url,
+        is_allowed_ui_url, prepare_ui_html,
+    },
     protocol::{AppEvent, Container, TabId, TlsState, ViewId},
     vault::CookieRec,
 };
@@ -26,9 +29,11 @@ use tao::{
     window::{Theme, Window},
 };
 use webkit2gtk::{
-    CacheModel, CookieManagerExt, TLSErrorsPolicy, DownloadExt, PolicyDecisionExt, PolicyDecisionType,
-    ResponsePolicyDecisionExt, SettingsExt, URIRequestExt, URIResponseExt, UserContentManagerExt, WebContext,
-    WebContextExt, WebProcessTerminationReason, WebViewExt, WebsiteDataManagerExt, WebsiteDataTypes,
+    CacheModel, CookieManagerExt, DownloadExt, PolicyDecisionExt, PolicyDecisionType,
+    ResponsePolicyDecisionExt, SecurityManagerExt, SettingsExt, TLSErrorsPolicy, URIRequestExt,
+    URIResponseExt, URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt,
+    UserContentManagerExt, WebContext, WebContextExt, WebProcessTerminationReason, WebViewExt,
+    WebsiteDataManagerExt, WebsiteDataTypes,
 };
 use wry::{
     NewWindowFeatures, NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtUnix,
@@ -147,6 +152,10 @@ thread_local! {
     static CONTAINER_ROOTS: RefCell<Vec<webkit2gtk::WebView>> = const { RefCell::new(Vec::new()) };
     /// Download prompt hookup, also attached to container contexts.
     static DOWNLOAD_HOOK: RefCell<Option<Rc<dyn Fn(&WebContext)>>> = const { RefCell::new(None) };
+    /// Rendered HTML documents served exclusively by the isolated `crow://ui/*` UI context.
+    static UI_DOCS: RefCell<HashMap<&'static str, Vec<u8>>> = RefCell::new(HashMap::new());
+    /// Whether the `crow://` custom URI scheme has been registered on `UI_ROOT`'s context.
+    static UI_SCHEME_READY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Ephemeral context: nothing on disk, certificate errors refuse the load.
@@ -233,8 +242,53 @@ fn builder<'a>(config: Config, page_js: String) -> WebViewBuilder<'a> {
         .with_initialization_script_for_main_only(page_js, false)
 }
 
+/// Registers the isolated `crow://` URI scheme ONCE on the internal UI context (`UI_ROOT`).
+/// Tab WebViews (`ROOT` and container contexts) never register this scheme and cannot reach it.
+fn ensure_ui_scheme(ctx: &WebContext) {
+    if UI_SCHEME_READY.with(|r| r.replace(true)) {
+        return;
+    }
+    if let Some(sm) = ctx.security_manager() {
+        sm.register_uri_scheme_as_secure("crow");
+        sm.register_uri_scheme_as_display_isolated("crow");
+    }
+    ctx.register_uri_scheme("crow", |req| {
+        let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
+        let route = uri
+            .strip_prefix("crow://ui/")
+            .map(|s| s.trim_end_matches('/'));
+        let doc = route.and_then(|r| UI_DOCS.with(|d| d.borrow().get(r).cloned()));
+        if let Some(bytes) = doc {
+            let len = bytes.len() as i64;
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+            let resp = URISchemeResponse::new(&stream, len);
+            resp.set_status(200, Some("OK"));
+            resp.set_content_type("text/html; charset=utf-8");
+            let headers = soup3::MessageHeaders::new(soup3::MessageHeadersType::Response);
+            headers.append("Content-Type", "text/html; charset=utf-8");
+            headers.append("Content-Security-Policy", UI_CSP_HEADER);
+            headers.append("X-Content-Type-Options", "nosniff");
+            headers.append("Cache-Control", "no-store");
+            resp.set_http_headers(headers);
+            req.finish_with_response(&resp);
+        } else {
+            let body = b"Not Found".to_vec();
+            let len = body.len() as i64;
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(body));
+            let resp = URISchemeResponse::new(&stream, len);
+            resp.set_status(404, Some("Not Found"));
+            resp.set_content_type("text/plain; charset=utf-8");
+            req.finish_with_response(&resp);
+        }
+    });
+}
+
 fn ui_builder<'a>() -> WebViewBuilder<'a> {
-    WebViewBuilder::new().with_incognito(true).with_related_view(root_of(&UI_ROOT))
+    let root = root_of(&UI_ROOT);
+    if let Some(ctx) = root.context() {
+        ensure_ui_scheme(&ctx);
+    }
+    WebViewBuilder::new().with_incognito(true).with_related_view(root)
 }
 
 /// Views live in a GtkLayout (requests no size, so the window stays freely resizable);
@@ -942,40 +996,6 @@ pub fn native_decorations() -> bool {
     std::env::var_os("CROW_DECORATIONS").is_some_and(|v| v != "0")
 }
 
-/// Adapts the macOS-written browser UI: shortcut labels, paths, drawn window controls.
-fn ui_html(html: String) -> String {
-    const MAP: &[(&str, &str)] = &[
-        ("⌃⌘L", "Ctrl+Shift+L"),
-        ("⌘⌥B", "Ctrl+Shift+B"),
-        ("⌘⌥L", "Ctrl+Shift+Y"),
-        ("⌘⇧H", "Alt+Home"),
-        ("⌘⇧G", "Shift+F3"),
-        ("⌘+ / ⌘− / ⌘0", "Ctrl++ / Ctrl+− / Ctrl+0"),
-        ("⌘[", "Alt+←"),
-        ("⌘]", "Alt+→"),
-        ("⌘G", "F3"),
-        ("⌘", "Ctrl+"),
-        ("Zobraziť vo Finderi", "Zobraziť v priečinku"),
-        ("ukáže vo Finderi", "ukáže v správcovi súborov"),
-        ("Zobrazit ve Finderu", "Zobrazit ve složce"),
-        ("zobrazí ve Finderu", "zobrazí ve správci souborů"),
-        ("Show in Finder", "Show in folder"),
-        ("shown in Finder", "shown in the file manager"),
-        ("Im Finder zeigen", "Im Ordner zeigen"),
-        ("im Finder angezeigt", "im Dateimanager angezeigt"),
-        ("⌥klik", "Alt+klik"),
-        ("⌥click", "Alt+click"),
-        ("⌥Klick", "Alt+Klick"),
-        ("~/Library/Application Support/Crow/", "~/.local/share/crow/"),
-    ];
-    let mut html = html;
-    for (a, b) in MAP {
-        html = html.replace(a, b);
-    }
-    let class = if native_decorations() { "linux" } else { "linux chrome" };
-    html.replacen("<body>", &format!("<body class=\"{class}\">"), 1)
-}
-
 fn file_uri(path: &str) -> String {
     let mut s = String::from("file://");
     for b in path.bytes() {
@@ -1303,11 +1323,16 @@ impl WebViewBackend for LinuxGtkBackend {
     fn create_ui_view(&mut self, spec: UiViewSpec) -> Result<ViewId, BackendError> {
         let p = self.shared.proxy.clone();
         let origin = spec.origin;
+        let route = origin.route().expect("UI origin must have a crow://ui route");
+        let expected_url = format!("crow://ui/{route}");
+        let expected_nav = expected_url.clone();
+        let doc = prepare_ui_html(&spec.html, "linux", native_decorations()).into_bytes();
+        UI_DOCS.with(|d| d.borrow_mut().insert(route, doc));
         let b = ui_builder()
-            .with_html(ui_html(spec.html))
+            .with_url(&expected_url)
             .with_background_color(spec.background)
             .with_focused(spec.focused)
-            .with_navigation_handler(|url| url == "about:blank")
+            .with_navigation_handler(move |url| is_allowed_ui_url(&url, &expected_nav))
             .with_ipc_handler(move |req| {
                 let _ = p.send_event(AppEvent::Ipc {
                     origin,
