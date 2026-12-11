@@ -2,7 +2,7 @@
 //! in the binary). The installer is only downloaded after the user clicks, verified against the
 //! release's SHA-256 digest and revealed in the file manager, never executed.
 
-use crate::app::UserEvent;
+use crate::protocol::AppEvent;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -196,10 +196,10 @@ fn latest() -> Result<Option<Info>, String> {
     }))
 }
 
-/// Background check; answers with `UserEvent::Update`.
-pub fn check(proxy: EventLoopProxy<UserEvent>, manual: bool) {
+/// Background check; answers with `AppEvent::Update`.
+pub fn check(proxy: EventLoopProxy<AppEvent>, manual: bool) {
     std::thread::spawn(move || {
-        let _ = proxy.send_event(UserEvent::Update { result: latest(), manual });
+        let _ = proxy.send_event(AppEvent::Update { result: latest(), manual });
     });
 }
 
@@ -242,7 +242,7 @@ fn sha256_of(path: &Path) -> Option<String> {
 
 /// Downloads the installer (user already confirmed), verifies its digest, then reveals it.
 /// Progress goes through the regular download events so it shows in the Downloads panel.
-pub fn download(proxy: EventLoopProxy<UserEvent>, asset: Asset) {
+pub fn download(proxy: EventLoopProxy<AppEvent>, asset: Asset) {
     std::thread::spawn(move || {
         let dir = download_dir();
         let _ = fs::create_dir_all(&dir);
@@ -252,7 +252,7 @@ pub fn download(proxy: EventLoopProxy<UserEvent>, asset: Asset) {
         let send = |e| {
             let _ = proxy.send_event(e);
         };
-        send(UserEvent::DownloadStarted { url: asset.url.clone(), path: path.clone() });
+        send(AppEvent::DownloadStarted { url: asset.url.clone(), path: path.clone() });
         let fetched = private_file(&part).ok().and_then(|()| {
             curl()
                 .args(["--max-time", "1800", "--max-filesize"])
@@ -269,7 +269,7 @@ pub fn download(proxy: EventLoopProxy<UserEvent>, asset: Asset) {
         if !ok {
             let _ = fs::remove_file(&part);
         }
-        send(UserEvent::DownloadDone { url: asset.url.clone(), ok });
-        send(UserEvent::UpdateSaved(ok.then_some(path)));
+        send(AppEvent::DownloadDone { url: asset.url.clone(), ok });
+        send(AppEvent::UpdateSaved(ok.then_some(path)));
     });
 }

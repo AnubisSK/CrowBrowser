@@ -16,13 +16,15 @@ mod cert;
 mod default_browser;
 mod download;
 mod gamepad;
+mod pages;
+mod protocol;
 mod settings;
 mod update;
 mod vault;
 #[cfg_attr(target_os = "linux", path = "wk_gtk.rs")]
 mod wk;
 
-use app::{App, UserEvent};
+use app::App;
 use mimalloc::MiMalloc;
 #[cfg(target_os = "macos")]
 use muda::{
@@ -35,6 +37,7 @@ use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSData;
+use protocol::AppEvent;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -51,7 +54,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[allow(unused_mut)]
-    let mut builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    let mut builder = EventLoopBuilder::<AppEvent>::with_user_event();
     #[cfg(target_os = "linux")]
     {
         // Wayland app_id / X11 WM_CLASS; matches com.crow.browser.desktop (icon, name).
@@ -76,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _menu = {
         let proxy = event_loop.create_proxy();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-            let _ = proxy.send_event(UserEvent::Menu(e.id.0));
+            let _ = proxy.send_event(AppEvent::Menu(e.id.0));
         }));
         build_menu()?
     };
@@ -101,24 +104,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Menu shortcuts: there is no global menu bar, so they are handled on the GTK window.
         let proxy = event_loop.create_proxy();
         wk::init_window(&window, move |cmd| {
-            let _ = proxy.send_event(UserEvent::Menu(cmd));
+            let _ = proxy.send_event(AppEvent::Menu(cmd));
         });
     }
 
     let mut app = App::new(window, event_loop.create_proxy());
     if !urls.is_empty() {
-        app.handle(UserEvent::OpenUrls(urls));
+        app.handle(AppEvent::OpenUrls(urls));
     }
 
     event_loop.run(move |event, _, control_flow| {
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                app.handle(UserEvent::Menu("quit".into()));
+                app.handle(AppEvent::Menu("quit".into()));
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => app.resize(),
             Event::WindowEvent { event: WindowEvent::Focused(on), .. } => app.focused(on),
             // macOS: links from other apps once Crow is the default browser.
-            Event::Opened { urls } => app.handle(UserEvent::OpenUrls(urls.iter().map(std::string::ToString::to_string).collect())),
+            Event::Opened { urls } => app.handle(AppEvent::OpenUrls(urls.iter().map(std::string::ToString::to_string).collect())),
             Event::UserEvent(e) => app.handle(e),
             Event::LoopDestroyed => app.shutdown(),
             _ => {}

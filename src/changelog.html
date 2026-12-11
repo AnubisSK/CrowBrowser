@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src data:; frame-ancestors 'none';">
-<title>{{whats_new}} · CrowBrowser 0.1.4</title>
+<title>{{whats_new}} · CrowBrowser {{@version}}</title>
 <style>
   :root {
     color-scheme: dark;
@@ -36,11 +36,32 @@
 <body>
 <main>
   <header>
-    <h1>{{whats_new}} <span class="ver">0.1.4</span></h1>
+    <h1>{{whats_new}} <span class="ver">{{@version}}</span></h1>
     <p class="lead">{{cl_lead}}</p>
   </header>
 
-  <div class="release"><h2>0.1.4</h2><span class="date">{{cl14_date}}</span><span class="tag">{{cl_latest}}</span></div>
+  <div class="release"><h2>0.3.0</h2><span class="date">{{cl03_date}}</span><span class="tag">{{cl_latest}}</span></div>
+
+  <section>
+    <h2>{{cl03_security}}</h2>
+    <ul>
+      <li>{{cl03_sec_1}}</li>
+      <li>{{cl03_sec_2}}</li>
+      <li>{{cl03_sec_3}}</li>
+      <li>{{cl03_sec_4}}</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>{{cl03_arch}}</h2>
+    <ul>
+      <li>{{cl03_arch_1}}</li>
+      <li>{{cl03_arch_2}}</li>
+      <li>{{cl03_arch_3}}</li>
+    </ul>
+  </section>
+
+  <div class="release"><h2>0.1.4</h2><span class="date">{{cl14_date}}</span></div>
 
   <section>
     <h2>{{cl14_new}}</h2>

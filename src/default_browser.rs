@@ -1,8 +1,8 @@
 //! Default-browser integration: status, registration with the system, and (Linux) receiving
-//! links from other instances. Links themselves arrive as `UserEvent::OpenUrls` (macOS:
+//! links from other instances. Links themselves arrive as `AppEvent::OpenUrls` (macOS:
 //! `Event::Opened`; Linux: command line / the `open-url` action of the running instance).
 
-use crate::app::UserEvent;
+use crate::protocol::AppEvent;
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 
@@ -16,10 +16,10 @@ pub struct Status {
 
 /// Off the main thread (Linux spawns `xdg-*`): optionally registers Crow first, then reports
 /// the status and, after a registration, the `locales.json` key of the note to show.
-pub fn query(proxy: EventLoopProxy<UserEvent>, set: bool) {
+pub fn query(proxy: EventLoopProxy<AppEvent>, set: bool) {
     std::thread::spawn(move || {
         let note = set.then(set_default);
-        let _ = proxy.send_event(UserEvent::DefaultBrowser { status: status(), note });
+        let _ = proxy.send_event(AppEvent::DefaultBrowser { status: status(), note });
     });
 }
 
@@ -166,12 +166,12 @@ fn set_default() -> &'static str {
 /// Primary instance: links from later launches (`crow-browser <url>`) arrive through the
 /// exported GApplication action `open-url`.
 #[cfg(target_os = "linux")]
-pub fn listen(app: &gtk::Application, proxy: EventLoopProxy<UserEvent>) {
+pub fn listen(app: &gtk::Application, proxy: EventLoopProxy<AppEvent>) {
     use gtk::{gio, glib, prelude::*};
     let action = gio::SimpleAction::new("open-url", Some(glib::VariantTy::STRING));
     action.connect_activate(move |_, v| {
         if let Some(url) = v.and_then(|v| v.str()) {
-            let _ = proxy.send_event(UserEvent::OpenUrls(vec![url.to_string()]));
+            let _ = proxy.send_event(AppEvent::OpenUrls(vec![url.to_string()]));
         }
     });
     app.add_action(&action);

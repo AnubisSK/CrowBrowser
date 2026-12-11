@@ -1,5 +1,11 @@
 use crate::{
     adblock, cert, default_browser, download, gamepad,
+    pages::{
+        self, GAMEPAD_URL, INTERNAL_BASE, MAX_BLOCKED_HOSTS, SHIELDS_URL, ShieldStats, crash_page,
+        game_page, gamepad_diag_js, internal_address, internal_page, interstitial, is_internal,
+        to_url,
+    },
+    protocol::{AppEvent, Container, SaveFollowUp, UiOrigin},
     settings::{self, ENGINES, Settings},
     update,
     vault::{self, Bookmark, CookieRec, Download, HistoryEntry, MAX_HISTORY, Vault, VaultData},
@@ -11,7 +17,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     fmt::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -64,8 +70,6 @@ const score = (v) => v.clientWidth * v.clientHeight + (v.paused ? 0 : 1e9); \
 const v = vs.sort((a, b) => score(b) - score(a))[0]; \
 if (!v || !v.webkitSupportsPresentationMode || !v.webkitSupportsPresentationMode('picture-in-picture')) return 'none'; \
 v.webkitSetPresentationMode('picture-in-picture'); return 'pip'; })()";
-/// Session list of blocked domains shown on crow:shields is capped.
-const MAX_BLOCKED_HOSTS: usize = 500;
 const MAX_ALLOW: usize = 1000;
 /// Reopen-closed-tab memory and download list are bounded (oldest entries go first).
 const MAX_CLOSED_TABS: usize = 50;
@@ -110,126 +114,6 @@ const FAV_JS: &str = r#"(function () {
   next();
 })()"#;
 
-pub enum UserEvent {
-    Menu(String),
-    Ipc(String),
-    PageLoad {
-        tab: u32,
-        started: bool,
-        url: String,
-    },
-    Title {
-        tab: u32,
-        title: String,
-    },
-    NewTab(String),
-    /// Popup `id` opened by tab `opener` becomes a tab (same container as the opener).
-    AdoptTab { id: u32, opener: u32 },
-    /// A download wants to write to disk; held until the user answers the toolbar prompt.
-    /// `key` identifies the pending download inside `wk`, `tab` the requesting tab (if known).
-    DownloadAsk {
-        key: u32,
-        tab: Option<u32>,
-        url: String,
-        name: String,
-    },
-    DownloadStarted {
-        url: String,
-        path: PathBuf,
-    },
-    DownloadDone {
-        url: String,
-        ok: bool,
-    },
-    FindResult(String),
-    /// Exported cookies for a save: session token and cookie epoch at request time.
-    Cookies(Vec<CookieRec>, After, u64, u64),
-    /// Fresh cookie list for the site-info popover; `clear` = delete the site's cookies first.
-    SiteCookies {
-        cookies: Vec<CookieRec>,
-        clear: bool,
-    },
-    CookiesRestored,
-    /// Content-blocker list `id` is unchanged since WebKit compiled it: load, don't rebuild.
-    RulesCached {
-        id: &'static str,
-        hash: String,
-    },
-    /// Freshly converted part `id` of a filter group (`parts` lists in total), for WebKit.
-    RulesBuilt {
-        id: &'static str,
-        hash: String,
-        json: String,
-        parts: usize,
-    },
-    /// List has no sources (disabled).
-    RulesOff(&'static str),
-    RulesReady,
-    /// Content blocker blocked loads (collected via `wk::take_blocked`).
-    Blocked,
-    /// Live cookies for the logins panel; `revoke` = delete this site's cookies first.
-    VaultSessions {
-        cookies: Vec<CookieRec>,
-        revoke: Option<String>,
-    },
-    /// A tab's page entered/left element fullscreen (Linux; macOS uses WebKit's own window).
-    Fullscreen { tab: u32, on: bool },
-    /// Navigation refused by WebKit because of the server certificate.
-    TlsError {
-        tab: u32,
-        url: String,
-        reasons: Vec<&'static str>,
-    },
-    /// Result of a filter-list download the user asked for.
-    /// Manual list refresh finished: failed lists as (`locales.json` key, list name).
-    RulesNote(Vec<(&'static str, &'static str)>),
-    /// `PAGE_READ` result of the active page.
-    PageState {
-        tab: u32,
-        data: String,
-    },
-    /// Picture-in-picture toggle result (`PIP_JS`).
-    Pip(String),
-    /// Controller state from `gamepad::Bridge` (JSON list of `GamepadSnapshot`) for the active tab.
-    Gamepads(String),
-    /// The tab's page could not be loaded (offline, DNS, refused, timeout): reason key.
-    NetError {
-        tab: u32,
-        url: String,
-        reason: &'static str,
-    },
-    /// Panic wipe of WebKit's store finished: the vault is saved without the session.
-    StoreWiped,
-    /// The tab's web content process ended (crash, out of memory, WebGL hang).
-    WebProcessTerminated {
-        tab_id: u32,
-    },
-    /// Result of `FAV_READ` in a tab.
-    Icon {
-        tab: u32,
-        data: String,
-    },
-    Update {
-        result: Result<Option<update::Info>, String>,
-        manual: bool,
-    },
-    UpdateSaved(Option<PathBuf>),
-    /// Links handed over by the system (Crow as default browser / command line).
-    OpenUrls(Vec<String>),
-    /// Default-browser status; `note` = `locales.json` key after a registration attempt.
-    DefaultBrowser {
-        status: default_browser::Status,
-        note: Option<&'static str>,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum After {
-    Nothing,
-    Quit,
-    Lock,
-}
-
 thread_local! {
     /// Popup webviews created inside WebKit's callback, waiting to be adopted as tabs.
     static PENDING: RefCell<Vec<(u32, WebView)>> = const { RefCell::new(Vec::new()) };
@@ -239,7 +123,7 @@ thread_local! {
 #[derive(Clone)]
 struct TabCtx {
     window: Rc<Window>,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<AppEvent>,
     next_id: Rc<Cell<u32>>,
     /// Global ad-block switch, for popups created inside WebKit callbacks.
     adblock: Rc<Cell<bool>>,
@@ -258,7 +142,7 @@ impl TabCtx {
         id
     }
 
-    fn send(&self, e: UserEvent) {
+    fn send(&self, e: AppEvent) {
         let _ = self.proxy.send_event(e);
     }
 
@@ -274,18 +158,19 @@ impl TabCtx {
     ) -> wry::Result<WebView> {
         let (p1, p2) = (self.proxy.clone(), self.proxy.clone());
         let ctx = self.clone();
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut b = wk::builder(config, self.page_js.borrow().clone())
             .with_background_color(bg_of(&self.window))
             .with_on_page_load_handler(move |ev, url| {
                 let started = matches!(ev, PageLoadEvent::Started);
-                let _ = p1.send_event(UserEvent::PageLoad {
+                let _ = p1.send_event(AppEvent::PageLoad {
                     tab: id,
                     started,
                     url,
                 });
             })
             .with_document_title_changed_handler(move |title| {
-                let _ = p2.send_event(UserEvent::Title { tab: id, title });
+                let _ = p2.send_event(AppEvent::Title { tab: id, title });
             })
             .with_new_window_req_handler(move |url, features| ctx.popup(id, url, features));
         // Linux: downloads are watched once on the shared context (wk::watch_downloads).
@@ -304,14 +189,14 @@ impl TabCtx {
                         if let Some(dir) = path.parent().map(Path::to_path_buf) {
                             *path = download::unique_path(&dir, &name);
                         }
-                        let _ = p3.send_event(UserEvent::DownloadStarted {
+                        let _ = p3.send_event(AppEvent::DownloadStarted {
                             url,
                             path: path.clone(),
                         });
                         return true;
                     }
                     // No drive-by downloads: cancel, ask the user, retry on approval.
-                    let _ = p3.send_event(UserEvent::DownloadAsk {
+                    let _ = p3.send_event(AppEvent::DownloadAsk {
                         key: 0,
                         tab: Some(id),
                         url,
@@ -320,7 +205,7 @@ impl TabCtx {
                     false
                 })
                 .with_download_completed_handler(move |url, _, ok| {
-                    let _ = p4.send_event(UserEvent::DownloadDone { url, ok });
+                    let _ = p4.send_event(AppEvent::DownloadDone { url, ok });
                 });
         }
         let view = wk::attach(b, rect, &self.window)?;
@@ -348,10 +233,10 @@ impl TabCtx {
         ) {
             let response = wk::popup_response(&view);
             PENDING.with(|p| p.borrow_mut().push((id, view)));
-            self.send(UserEvent::AdoptTab { id, opener });
+            self.send(AppEvent::AdoptTab { id, opener });
             response
         } else {
-            self.send(UserEvent::NewTab(url));
+            self.send(AppEvent::NewTab(url));
             NewWindowResponse::Deny
         }
     }
@@ -361,7 +246,7 @@ impl TabCtx {
     /// `window.ipc` there (popups inherit the opener tab's configuration, also without IPC).
     /// The view never leaves its own document (`with_html` loads as `about:blank`): any other
     /// navigation is refused, so `window.ipc` can never reach web content.
-    fn ui_view(&self, html: &str, rect: Rect) -> Option<WebView> {
+    fn ui_view(&self, origin: UiOrigin, html: &str, rect: Rect) -> Option<WebView> {
         const CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'\">";
         // Dictionaries + `t()` go in first, so the page's own script can use them right away.
         let i18n = include_str!("i18n.js")
@@ -376,64 +261,13 @@ impl TabCtx {
             .with_focused(true)
             .with_navigation_handler(|url| url == "about:blank")
             .with_ipc_handler(move |req| {
-                let _ = p.send_event(UserEvent::Ipc(req.into_body()));
+                let _ = p.send_event(AppEvent::Ipc {
+                    origin,
+                    payload: req.into_body(),
+                });
             });
         wk::attach(b, rect, &self.window).ok()
     }
-}
-
-/// Cookie/storage jar of a tab. `Default` is the vault-backed store; the others each get an
-/// in-memory store of their own (separate cookies, logins, storage, cache), never saved and
-/// dropped with their last tab. `Isolated` also leaves no history.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-enum Container {
-    #[default]
-    Default,
-    Personal,
-    Work,
-    Isolated,
-}
-
-impl Container {
-    const ALL: [Self; 4] = [Self::Default, Self::Personal, Self::Work, Self::Isolated];
-
-    /// Toolbar / IPC name (`""` = default).
-    fn key(self) -> &'static str {
-        match self {
-            Self::Default => "",
-            Self::Personal => "personal",
-            Self::Work => "work",
-            Self::Isolated => "isolated",
-        }
-    }
-
-    fn label_key(self) -> &'static str {
-        match self {
-            Self::Default => "ct_default",
-            Self::Personal => "ct_personal",
-            Self::Work => "ct_work",
-            Self::Isolated => "ct_isolated",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        if s == "default" {
-            return Some(Self::Default);
-        }
-        Self::ALL.into_iter().find(|c| !c.key().is_empty() && c.key() == s)
-    }
-}
-
-/// What the shields did this session (crow:shields); never saved.
-#[derive(Default)]
-struct ShieldStats {
-    blocked: u64,
-    /// Blocked loads per domain (macOS reports them; capped at `MAX_BLOCKED_HOSTS`).
-    domains: HashMap<String, u64>,
-    /// Pages that read the gamepads (and got the masked id).
-    pad_pages: u32,
-    /// WebGL contexts refused on sites with WebGL off.
-    webgl: u64,
 }
 
 /// Site key for per-site lists (`www.` dropped), if `host` is a plain host name.
@@ -567,7 +401,7 @@ struct Session {
     dirty: bool,
     saving: bool,
     /// Save requested while an export was running (strongest `After` wins), run afterwards.
-    queued: Option<After>,
+    queued: Option<SaveFollowUp>,
     /// Bumped whenever cookies are deleted; an export requested before that is stale.
     cookie_epoch: u64,
     /// Identifies this unlocked session: async results of a locked (older) session are dropped.
@@ -611,7 +445,7 @@ impl Session {
             + if self.update_bar { UPD_H } else { 0.0 }
     }
 
-    fn poll_icons(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+    fn poll_icons(&mut self, proxy: &EventLoopProxy<AppEvent>) {
         self.fav_due = None;
         for t in &mut self.tabs {
             if t.fav_tries == 0 {
@@ -624,7 +458,7 @@ impl Session {
             t.fav_tries -= 1;
             let (p, tab) = (proxy.clone(), t.id);
             wk::eval_isolated(v, FAV_READ, move |data| {
-                let _ = p.send_event(UserEvent::Icon { tab, data });
+                let _ = p.send_event(AppEvent::Icon { tab, data });
             });
             if t.fav_tries > 0 {
                 self.fav_due = Some(Instant::now() + FAV_POLL);
@@ -634,7 +468,7 @@ impl Session {
 
     /// Active page, in the isolated world (no IPC in tabs): what the shim reported and whether
     /// it has a video. crow:gamepad gets the controllers Crow's bridge sees instead (`pads`).
-    fn poll_page(&self, proxy: &EventLoopProxy<UserEvent>, pads: Option<&[gamepad::PadInfo]>) {
+    fn poll_page(&self, proxy: &EventLoopProxy<AppEvent>, pads: Option<&[gamepad::PadInfo]>) {
         let Some(t) = self.cur() else { return };
         let Some(v) = &t.view else { return };
         if t.internal && t.url == GAMEPAD_URL {
@@ -646,7 +480,7 @@ impl Session {
         }
         let (p, tab) = (proxy.clone(), t.id);
         wk::eval_isolated(v, PAGE_READ, move |data| {
-            let _ = p.send_event(UserEvent::PageState { tab, data });
+            let _ = p.send_event(AppEvent::PageState { tab, data });
         });
     }
 
@@ -815,58 +649,9 @@ impl Session {
         internal_page(address, &cfg.language, &stats)
     }
 
-    /// crow:shields body: only what Crow really does (blocked loads and domains, masked gamepad
-    /// reads, refused WebGL contexts), the per-site exceptions and the open containers. Every
-    /// value is escaped; the page itself runs no script.
     fn shields_html(&self, cfg: &Settings) -> String {
-        let lang = cfg.language.as_str();
-        let tr = |k: &str, a: &[&str]| html_escape(&settings::tr(lang, k, a));
-        let mut o = String::new();
-        let _ = write!(o, r#"<div class="grid">"#);
-        for (n, k) in [
-            (self.stats.blocked, "sh_blocked_session"),
-            (self.data.blocked_total, "sh_blocked_total"),
-            (u64::from(self.stats.pad_pages), "sh_pad_pages"),
-            (self.stats.webgl, "sh_webgl"),
-        ] {
-            let _ = write!(o, r#"<div class="tile"><div class="num">{n}</div><div class="lbl">{}</div></div>"#, tr(k, &[]));
-        }
-        let _ = write!(o, "</div><section><h2>{}</h2>", tr("sh_domains", &[]));
-        let mut domains: Vec<_> = self.stats.domains.iter().collect();
-        domains.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        if !wk::BLOCK_STATS {
-            let _ = write!(o, r#"<p class="note">{}</p>"#, tr("shield_unavailable", &[]));
-        } else if domains.is_empty() {
-            let _ = write!(o, r#"<p class="note">{}</p>"#, tr("sh_domains_none", &[]));
-        } else {
-            o.push_str("<table>");
-            for (host, n) in domains.into_iter().take(40) {
-                let _ = write!(o, r#"<tr><td>{}</td><td class="n">{n}</td></tr>"#, html_escape(host));
-            }
-            o.push_str("</table>");
-        }
-        let on_off = |b: bool| tr(if b { "switch_on" } else { "switch_off" }, &[]);
-        let _ = write!(o, "</section><section><h2>{}</h2><table>", tr("sh_protections", &[]));
-        for (label, value) in [
-            (tr("adblock_full", &[""]), on_off(cfg.adblock)),
-            (tr("gamepad_setting", &[]), format!("{} · {}", on_off(cfg.gamepad_enabled), html_escape(adblock::PAD_ID))),
-        ] {
-            let _ = write!(o, "<tr><td>{label}</td><td>{value}</td></tr>");
-        }
-        o.push_str("</table></section>");
-        let none = tr("sh_none", &[]);
-        let _ = write!(o, "<section><h2>{}</h2><table>", tr("sh_sites", &[]));
-        for (k, list) in [("sh_sites_adblock", &cfg.adblock_allow), ("sh_sites_gamepad", &cfg.gamepad_sites), ("sh_sites_webgl", &cfg.webgl_off)] {
-            let v = if list.is_empty() { none.clone() } else { html_escape(&list.join(", ")) };
-            let _ = write!(o, "<tr><td>{}</td><td>{v}</td></tr>", tr(k, &[]));
-        }
-        let _ = write!(o, "</table></section><section><h2>{}</h2><table>", tr("sh_containers", &[]));
-        for c in Container::ALL {
-            let n = self.tabs.iter().filter(|t| t.container == c).count();
-            let _ = write!(o, r#"<tr><td><span class="dot {}"></span>{}</td><td class="n">{n}</td></tr>"#, c.key(), tr(c.label_key(), &[]));
-        }
-        let _ = write!(o, r#"</table><p class="note">{}</p></section>"#, tr("sh_containers_note", &[]));
-        o
+        let counts = Container::ALL.map(|c| self.tabs.iter().filter(|t| t.container == c).count());
+        pages::shields_html(cfg, &self.stats, self.data.blocked_total, wk::BLOCK_STATS, counts)
     }
 
     fn push_shield(&self, cfg: &Settings) {
@@ -925,27 +710,27 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(window: Window, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(window: Window, proxy: EventLoopProxy<AppEvent>) -> Self {
         refresh_rules(proxy.clone(), Vec::new(), false);
         let p = proxy.clone();
         wk::on_blocked(move || {
-            let _ = p.send_event(UserEvent::Blocked);
+            let _ = p.send_event(AppEvent::Blocked);
         });
         let p = proxy.clone();
         wk::on_fullscreen(move |tab, on| {
-            let _ = p.send_event(UserEvent::Fullscreen { tab, on });
+            let _ = p.send_event(AppEvent::Fullscreen { tab, on });
         });
         let p = proxy.clone();
         wk::on_tls_error(move |tab, url, reasons| {
-            let _ = p.send_event(UserEvent::TlsError { tab, url, reasons });
+            let _ = p.send_event(AppEvent::TlsError { tab, url, reasons });
         });
         let p = proxy.clone();
         wk::on_net_error(move |tab, url, reason| {
-            let _ = p.send_event(UserEvent::NetError { tab, url, reason });
+            let _ = p.send_event(AppEvent::NetError { tab, url, reason });
         });
         let p = proxy.clone();
         wk::on_crash(move |tab_id| {
-            let _ = p.send_event(UserEvent::WebProcessTerminated { tab_id });
+            let _ = p.send_event(AppEvent::WebProcessTerminated { tab_id });
         });
         #[cfg(target_os = "linux")]
         {
@@ -953,7 +738,7 @@ impl App {
             wk::watch_downloads(
                 &wk::new_store(),
                 move |key, url, name| {
-                    let _ = p0.send_event(UserEvent::DownloadAsk {
+                    let _ = p0.send_event(AppEvent::DownloadAsk {
                         key,
                         tab: None,
                         url,
@@ -961,10 +746,10 @@ impl App {
                     });
                 },
                 move |url, path| {
-                    let _ = p1.send_event(UserEvent::DownloadStarted { url, path });
+                    let _ = p1.send_event(AppEvent::DownloadStarted { url, path });
                 },
                 move |url, ok| {
-                    let _ = p2.send_event(UserEvent::DownloadDone { url, ok });
+                    let _ = p2.send_event(AppEvent::DownloadDone { url, ok });
                 },
             );
         }
@@ -1002,7 +787,7 @@ impl App {
         let html = include_str!("lock.html")
             .replace("/*MODE*/", &js(mode))
             .replace("/*LOGO*/", include_str!("../assets/logo.svg"));
-        self.lock = self.ctx.ui_view(&html, full_rect(&self.ctx.window));
+        self.lock = self.ctx.ui_view(UiOrigin::Lock, &html, full_rect(&self.ctx.window));
     }
 
     /// Lock-screen error (`key` in `locales.json`), shown in the UI language.
@@ -1056,18 +841,18 @@ impl App {
         }
     }
 
-    pub fn handle(&mut self, ev: UserEvent) {
+    pub fn handle(&mut self, ev: AppEvent) {
         match ev {
-            UserEvent::Menu(cmd) => self.command(&cmd),
-            UserEvent::Ipc(mut msg) => {
-                self.command(&msg);
-                msg.zeroize(); // may contain a password
+            AppEvent::Menu(cmd) => self.command(&cmd),
+            AppEvent::Ipc { origin: _, mut payload } => {
+                self.command(&payload);
+                payload.zeroize(); // may contain a password
             }
-            UserEvent::PageLoad { tab, started, url } => self.page_load(tab, started, url),
-            UserEvent::Title { tab, title } => self.title(tab, title),
-            UserEvent::NewTab(url) => self.open_tab(url),
-            UserEvent::OpenUrls(urls) => self.open_external(urls),
-            UserEvent::DefaultBrowser { status, note } => {
+            AppEvent::PageLoad { tab, started, url } => self.page_load(tab, started, url),
+            AppEvent::Title { tab, title } => self.title(tab, title),
+            AppEvent::NewTab(url) => self.open_tab(url),
+            AppEvent::OpenUrls(urls) => self.open_external(urls),
+            AppEvent::DefaultBrowser { status, note } => {
                 let Some(s) = self.s.as_mut() else { return };
                 s.default_browser = Some(status);
                 if let Some(key) = note {
@@ -1077,16 +862,16 @@ impl App {
                     let _ = p.evaluate_script(&format!("setDefaultBrowser({})", json!(status)));
                 }
             }
-            UserEvent::AdoptTab { id, opener } => self.adopt(id, opener),
-            UserEvent::DownloadAsk {
+            AppEvent::AdoptTab { id, opener } => self.adopt(id, opener),
+            AppEvent::DownloadAsk {
                 key,
                 tab,
                 url,
                 name,
             } => self.download_ask(key, tab, url, &name),
-            UserEvent::DownloadStarted { url, path } => self.download_started(url, &path),
-            UserEvent::DownloadDone { url, ok } => self.download_done(&url, ok),
-            UserEvent::FindResult(r) => {
+            AppEvent::DownloadStarted { url, path } => self.download_started(url, &path),
+            AppEvent::DownloadDone { url, ok } => self.download_done(&url, ok),
+            AppEvent::FindResult(r) => {
                 if let Some(s) = &self.s {
                     s.eval(&format!(
                         "findCount({})",
@@ -1094,14 +879,14 @@ impl App {
                     ));
                 }
             }
-            UserEvent::Cookies(c, after, token, epoch) => self.saved(c, after, token, epoch),
-            UserEvent::CookiesRestored => self.restored(true),
-            UserEvent::SiteCookies { cookies, clear } => self.site_cookies(cookies, clear),
-            UserEvent::VaultSessions { cookies, revoke } => self.vault_sessions(cookies, revoke),
-            UserEvent::RulesCached { id, hash } => {
+            AppEvent::Cookies(c, after, token, epoch) => self.saved(c, after, token, epoch),
+            AppEvent::CookiesRestored => self.restored(true),
+            AppEvent::SiteCookies { cookies, clear } => self.site_cookies(cookies, clear),
+            AppEvent::VaultSessions { cookies, revoke } => self.vault_sessions(cookies, revoke),
+            AppEvent::RulesCached { id, hash } => {
                 let (p, p2) = (self.ctx.proxy.clone(), self.ctx.proxy.clone());
                 let ok = move || {
-                    let _ = p.send_event(UserEvent::RulesReady);
+                    let _ = p.send_event(AppEvent::RulesReady);
                 };
                 // WebKit lost its compiled copy: convert the group again, use this part.
                 let fail = move || {
@@ -1115,20 +900,20 @@ impl App {
                         };
                         let parts = jsons.len();
                         let e = match jsons.into_iter().nth(i) {
-                            Some(json) => UserEvent::RulesBuilt {
+                            Some(json) => AppEvent::RulesBuilt {
                                 id,
                                 hash,
                                 json,
                                 parts,
                             },
-                            None => UserEvent::RulesOff(id),
+                            None => AppEvent::RulesOff(id),
                         };
                         let _ = p.send_event(e);
                     });
                 };
                 wk::load_rules(id, ok, fail);
             }
-            UserEvent::RulesBuilt {
+            AppEvent::RulesBuilt {
                 id,
                 hash,
                 json,
@@ -1137,15 +922,15 @@ impl App {
                 let p = self.ctx.proxy.clone();
                 wk::compile_rules(id, json, move || {
                     adblock::mark_compiled(id, &hash, parts);
-                    let _ = p.send_event(UserEvent::RulesReady);
+                    let _ = p.send_event(AppEvent::RulesReady);
                 });
             }
-            UserEvent::RulesOff(id) => {
+            AppEvent::RulesOff(id) => {
                 wk::drop_rules(id);
                 adblock::forget(id);
-                self.handle(UserEvent::RulesReady);
+                self.handle(AppEvent::RulesReady);
             }
-            UserEvent::Blocked => {
+            AppEvent::Blocked => {
                 let blocked = wk::take_blocked();
                 let hosts = wk::take_blocked_hosts();
                 let Some(s) = self.s.as_mut() else { return };
@@ -1167,15 +952,15 @@ impl App {
                 s.eval(&format!("setBlocked({n})"));
                 s.push_shield(&self.cfg);
             }
-            UserEvent::TlsError { tab, url, reasons } => self.tls_error(tab, url, &reasons),
-            UserEvent::WebProcessTerminated { tab_id } => self.web_process_terminated(tab_id),
-            UserEvent::NetError { tab, url, reason } => self.net_error(tab, url, reason),
-            UserEvent::StoreWiped => {
+            AppEvent::TlsError { tab, url, reasons } => self.tls_error(tab, url, &reasons),
+            AppEvent::WebProcessTerminated { tab_id } => self.web_process_terminated(tab_id),
+            AppEvent::NetError { tab, url, reason } => self.net_error(tab, url, reason),
+            AppEvent::StoreWiped => {
                 let Some(s) = self.s.as_mut() else { return };
                 s.dirty = true;
-                self.persist(After::Nothing);
+                self.persist(SaveFollowUp::Nothing);
             }
-            UserEvent::Fullscreen { tab, on } => {
+            AppEvent::Fullscreen { tab, on } => {
                 let Some(s) = self.s.as_mut() else { return };
                 s.video_fullscreen = if on { Some(tab) } else { s.video_fullscreen.filter(|t| *t != tab) };
                 if on {
@@ -1184,7 +969,7 @@ impl App {
                 // WebKit fullscreens the window itself; this makes the view fill it.
                 self.resize();
             }
-            UserEvent::RulesNote(errors) => {
+            AppEvent::RulesNote(errors) => {
                 if let Some(s) = &self.s {
                     if errors.is_empty() {
                         s.note("adblock_lists_updated", &[]);
@@ -1194,22 +979,22 @@ impl App {
                     }
                 }
             }
-            UserEvent::RulesReady => {
+            AppEvent::RulesReady => {
                 if let Some(s) = self.s.as_mut() {
                     s.apply_rules_all(&self.cfg);
                     s.refresh_panel(&self.cfg);
                 }
             }
-            UserEvent::Icon { tab, data } => self.icon(tab, data),
-            UserEvent::PageState { tab, data } => self.page_state(tab, &data),
-            UserEvent::Pip(r) => {
+            AppEvent::Icon { tab, data } => self.icon(tab, data),
+            AppEvent::PageState { tab, data } => self.page_state(tab, &data),
+            AppEvent::Pip(r) => {
                 if let (Some(s), "none") = (&self.s, r.as_str()) {
                     s.note("pip_none", &[]);
                 }
             }
-            UserEvent::Gamepads(state) => self.push_pads(&state),
-            UserEvent::Update { result, manual } => self.update_result(result, manual),
-            UserEvent::UpdateSaved(path) => {
+            AppEvent::Gamepads(state) => self.push_pads(&state),
+            AppEvent::Update { result, manual } => self.update_result(result, manual),
+            AppEvent::UpdateSaved(path) => {
                 let Some(s) = self.s.as_mut() else { return };
                 s.update_busy = false;
                 match path {
@@ -1276,7 +1061,7 @@ impl App {
             }
         }
         if s.dirty && !s.saving && s.ready {
-            self.persist(After::Nothing);
+            self.persist(SaveFollowUp::Nothing);
         }
     }
 
@@ -1401,14 +1186,14 @@ impl App {
         let w = &self.ctx.window;
         wk::set_theme(w, theme_of(&self.cfg.theme));
         let html = include_str!("toolbar.html").to_string();
-        let Some(toolbar) = self.ctx.ui_view(&html, toolbar_rect(w, TABS_H + NAV_H)) else {
+        let Some(toolbar) = self.ctx.ui_view(UiOrigin::Toolbar, &html, toolbar_rect(w, TABS_H + NAV_H)) else {
             return self.lock_fail("window_failed");
         };
         self.lock = None;
         let store = wk::new_store();
         let p = self.ctx.proxy.clone();
         wk::import_cookies(&store, &data.cookies, move || {
-            let _ = p.send_event(UserEvent::CookiesRestored);
+            let _ = p.send_event(AppEvent::CookiesRestored);
         });
         // If WebKit never answers, the session still opens (see `timer`).
         self.restore_by = Some(Instant::now() + RESTORE_TIMEOUT);
@@ -1847,7 +1632,7 @@ impl App {
         s.cookie_epoch += 1;
         let p = self.ctx.proxy.clone();
         wk::clear_store(&s.store, move || {
-            let _ = p.send_event(UserEvent::StoreWiped);
+            let _ = p.send_event(AppEvent::StoreWiped);
         });
         s.tabs.push(Tab::new(self.ctx.next(), "about:blank".into(), None));
         s.active = 0;
@@ -1910,7 +1695,7 @@ impl App {
         let html = include_str!("gamepadinfo.html").replace("/*DATA*/", &data.to_string().replace("</", "<\\/"));
         let h = if s.site_h > 0.0 { s.site_h } else { 280.0 };
         s.shield_open = false;
-        s.site = self.ctx.ui_view(&html, site_rect(&self.ctx.window, s.site_x, h));
+        s.site = self.ctx.ui_view(UiOrigin::GamepadInfo, &html, site_rect(&self.ctx.window, s.site_x, h));
     }
 
     /// `PAGE_READ` of a tab: gamepad and video chips, refused WebGL contexts (crow:shields).
@@ -2012,7 +1797,7 @@ impl App {
         } else if s.site.is_some() {
             self.request_site_cookies(false);
         }
-        self.persist(After::Nothing);
+        self.persist(SaveFollowUp::Nothing);
     }
 
     /// Exports live cookies for the logins panel (`revoke`: delete that site's first).
@@ -2021,7 +1806,7 @@ impl App {
         let p = self.ctx.proxy.clone();
         let revoke = RefCell::new(revoke);
         wk::export_cookies(&s.store, move |cookies| {
-            let _ = p.send_event(UserEvent::VaultSessions {
+            let _ = p.send_event(AppEvent::VaultSessions {
                 cookies,
                 revoke: revoke.borrow_mut().take(),
             });
@@ -2052,7 +1837,7 @@ impl App {
             return wk::delete_cookies(&s.store, &gone, move || {
                 let p = p.clone();
                 wk::export_cookies(&store, move |cookies| {
-                    let _ = p.send_event(UserEvent::VaultSessions {
+                    let _ = p.send_event(AppEvent::VaultSessions {
                         cookies,
                         revoke: None,
                     });
@@ -2098,7 +1883,7 @@ impl App {
         let Some(s) = self.s.as_ref() else { return };
         let p = self.ctx.proxy.clone();
         wk::export_cookies(&s.store, move |cookies| {
-            let _ = p.send_event(UserEvent::SiteCookies { cookies, clear });
+            let _ = p.send_event(AppEvent::SiteCookies { cookies, clear });
         });
     }
 
@@ -2117,7 +1902,7 @@ impl App {
             let rest = RefCell::new(Some(rest));
             return wk::delete_cookies(&s.store, &site, move || {
                 if let Some(cookies) = rest.take() {
-                    let _ = p.send_event(UserEvent::SiteCookies {
+                    let _ = p.send_event(AppEvent::SiteCookies {
                         cookies,
                         clear: false,
                     });
@@ -2154,7 +1939,7 @@ impl App {
         let h = if s.site_h > 0.0 { s.site_h } else { 260.0 };
         s.site = self
             .ctx
-            .ui_view(&html, site_rect(&self.ctx.window, s.site_x, h));
+            .ui_view(UiOrigin::SiteInfo, &html, site_rect(&self.ctx.window, s.site_x, h));
     }
 
     fn download_ask(&mut self, key: u32, tab: Option<u32>, url: String, name: &str) {
@@ -2228,14 +2013,14 @@ impl App {
     fn quit(&mut self) {
         if self.s.is_some() {
             self.quit_at = Some(Instant::now() + QUIT_TIMEOUT);
-            self.persist(After::Quit);
+            self.persist(SaveFollowUp::Quit);
         } else {
             self.exit = true;
         }
     }
 
     /// Exports cookies from WebKit (async), then encrypts everything to disk.
-    fn persist(&mut self, after: After) {
+    fn persist(&mut self, after: SaveFollowUp) {
         let Some(s) = self.s.as_mut() else { return };
         if !s.ready {
             // Cookies not restored yet: don't overwrite them with a partial set.
@@ -2245,17 +2030,17 @@ impl App {
         // One export at a time: later requests are queued, so an older cookie list can never
         // arrive after (and overwrite) a newer one.
         if s.saving {
-            s.queued = Some(stronger(s.queued.unwrap_or(After::Nothing), after));
+            s.queued = Some(s.queued.unwrap_or(SaveFollowUp::Nothing).stronger(after));
             return;
         }
         s.saving = true;
         let (p, token, epoch) = (self.ctx.proxy.clone(), s.token, s.cookie_epoch);
         wk::export_cookies(&s.store, move |c| {
-            let _ = p.send_event(UserEvent::Cookies(c, after, token, epoch));
+            let _ = p.send_event(AppEvent::Cookies(c, after, token, epoch));
         });
     }
 
-    fn saved(&mut self, cookies: Vec<CookieRec>, after: After, token: u64, epoch: u64) {
+    fn saved(&mut self, cookies: Vec<CookieRec>, after: SaveFollowUp, token: u64, epoch: u64) {
         let Some(s) = self.s.as_mut() else { return };
         if token != s.token {
             // Late export of a session that was locked meanwhile: never written into this one.
@@ -2265,7 +2050,7 @@ impl App {
         let queued = s.queued.take();
         if epoch != s.cookie_epoch {
             // Cookies were deleted while this export ran: it may still contain them. Export again.
-            return self.persist(stronger(after, queued.unwrap_or(After::Nothing)));
+            return self.persist(after.stronger(queued.unwrap_or(SaveFollowUp::Nothing)));
         }
         if s.cookies_ok {
             s.data.cookies = cookies;
@@ -2288,16 +2073,16 @@ impl App {
         s.save_now(&self.cfg);
         match queued {
             // Requested during this export: one more export so nothing set meanwhile is lost.
-            Some(q) => self.persist(stronger(after, q)),
+            Some(q) => self.persist(after.stronger(q)),
             None => self.after_save(after),
         }
     }
 
-    fn after_save(&mut self, after: After) {
+    fn after_save(&mut self, after: SaveFollowUp) {
         match after {
-            After::Nothing => {}
-            After::Quit => self.exit = true,
-            After::Lock => {
+            SaveFollowUp::Nothing => {}
+            SaveFollowUp::Quit => self.exit = true,
+            SaveFollowUp::Lock => {
                 self.restore_by = None;
                 if let Some(s) = self.s.take() {
                     for a in &s.asks {
@@ -2492,7 +2277,7 @@ impl App {
                 let _ = v.evaluate_script_with_callback(
                     &format!("{FIND_JS}({},{})", js(&r.q), js(&r.dir)),
                     move |res| {
-                        let _ = p.send_event(UserEvent::FindResult(res));
+                        let _ = p.send_event(AppEvent::FindResult(res));
                     },
                 );
             }
@@ -2547,7 +2332,7 @@ impl App {
                     let html = include_str!("panel.html").replace("/*DATA*/", &data);
                     s.panel = self
                         .ctx
-                        .ui_view(&html, content_rect(&self.ctx.window, s.top()));
+                        .ui_view(UiOrigin::Panel, &html, content_rect(&self.ctx.window, s.top()));
                     s.panel_section = arg.to_string();
                 }
                 s.sync(&self.cfg);
@@ -2593,7 +2378,7 @@ impl App {
                     // Hidden tabs are unloaded now; the visible one is rebuilt when the panel closes.
                     "gamepad_enabled" => {
                         s.sync(&self.cfg);
-                        self.persist(After::Nothing);
+                        self.persist(SaveFollowUp::Nothing);
                         return self.shim_changed(false);
                     }
                     "adblock_easylist" | "adblock_hosts" => {
@@ -2614,7 +2399,7 @@ impl App {
                     _ => {}
                 }
                 s.sync(&self.cfg);
-                self.persist(After::Nothing);
+                self.persist(SaveFollowUp::Nothing);
             }
             "adblock-update" => {
                 let (easylist, hosts) = (self.cfg.adblock_easylist, self.cfg.adblock_hosts);
@@ -2774,14 +2559,14 @@ impl App {
                     return s.note("allowlist_full", &[]);
                 }
                 s.dirty = true;
-                self.persist(After::Nothing);
+                self.persist(SaveFollowUp::Nothing);
                 self.shim_changed(true);
             }
             "pip" => {
                 let Some(v) = s.view() else { return };
                 let p = self.ctx.proxy.clone();
                 wk::eval_isolated(v, PIP_JS, move |r| {
-                    let _ = p.send_event(UserEvent::Pip(r));
+                    let _ = p.send_event(AppEvent::Pip(r));
                 });
             }
             // Right click on "+": container picker (same toggle rule as site-info).
@@ -2792,7 +2577,7 @@ impl App {
                 s.site_x = arg.parse().unwrap_or(0.0);
                 let h = if s.site_h > 0.0 { s.site_h } else { 240.0 };
                 s.shield_open = false;
-                s.site = self.ctx.ui_view(include_str!("containers.html"), site_rect(&self.ctx.window, s.site_x, h));
+                s.site = self.ctx.ui_view(UiOrigin::Containers, include_str!("containers.html"), site_rect(&self.ctx.window, s.site_x, h));
             }
             "new-tab-container" => {
                 let Some(c) = Container::parse(arg) else { return };
@@ -2822,7 +2607,7 @@ impl App {
                 let h = if s.site_h > 0.0 { s.site_h } else { 300.0 };
                 s.site = self
                     .ctx
-                    .ui_view(&html, site_rect(&self.ctx.window, s.site_x, h));
+                    .ui_view(UiOrigin::Shield, &html, site_rect(&self.ctx.window, s.site_x, h));
                 s.shield_open = true;
             }
             "get-adblock-stats" => s.push_shield(&self.cfg),
@@ -2849,7 +2634,7 @@ impl App {
                     }
                 }
                 s.dirty = true;
-                self.persist(After::Nothing);
+                self.persist(SaveFollowUp::Nothing);
             }
             "delete-vault-session" => {
                 let site = arg.trim().to_ascii_lowercase();
@@ -2876,7 +2661,7 @@ impl App {
                 s.site = None;
                 self.session_cmd("panel", "settings");
             }
-            "lock" => self.persist(After::Lock),
+            "lock" => self.persist(SaveFollowUp::Lock),
             "panic" => self.panic(),
             _ => {}
         }
@@ -2886,7 +2671,7 @@ impl App {
 /// Off the main thread: downloads `fetch`, then for each content-blocker list either reuses
 /// WebKit's compiled copy (inputs unchanged) or converts the filter lists again.
 fn refresh_rules(
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<AppEvent>,
     fetch: Vec<&'static adblock::Source>,
     manual: bool,
 ) {
@@ -2899,25 +2684,25 @@ fn refresh_rules(
             .filter_map(|s| adblock::fetch(s).err().map(|k| (k, s.name)))
             .collect();
         if manual && !fetch.is_empty() {
-            send(UserEvent::RulesNote(errors));
+            send(AppEvent::RulesNote(errors));
         }
         for id in adblock::LEGACY {
-            send(UserEvent::RulesOff(id));
+            send(AppEvent::RulesOff(id));
         }
         for g in adblock::GROUPS {
             let Some(hash) = adblock::input_hash(g) else {
-                g.parts.iter().for_each(|p| send(UserEvent::RulesOff(p)));
+                g.parts.iter().for_each(|p| send(AppEvent::RulesOff(p)));
                 continue;
             };
             if let Some(n) = adblock::compiled_parts(g, &hash) {
                 for (i, id) in g.parts.iter().enumerate() {
                     send(if i < n {
-                        UserEvent::RulesCached {
+                        AppEvent::RulesCached {
                             id,
                             hash: hash.clone(),
                         }
                     } else {
-                        UserEvent::RulesOff(id)
+                        AppEvent::RulesOff(id)
                     });
                 }
             } else if let Some(jsons) = adblock::build(g) {
@@ -2925,13 +2710,13 @@ fn refresh_rules(
                 let mut jsons = jsons.into_iter();
                 for id in g.parts {
                     send(match jsons.next() {
-                        Some(json) => UserEvent::RulesBuilt {
+                        Some(json) => AppEvent::RulesBuilt {
                             id,
                             hash: hash.clone(),
                             json,
                             parts,
                         },
-                        None => UserEvent::RulesOff(id),
+                        None => AppEvent::RulesOff(id),
                     });
                 }
             }
@@ -2953,103 +2738,6 @@ fn apply_rules(cfg: &Settings, t: &mut Tab, url: &str) {
         wk::set_rules(v, on);
         t.blocking = Some(on);
     }
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-/// Static certificate-error page (rendered in the tab, which has no IPC), in the UI language.
-fn interstitial(lang: &str, host: &str, reasons: &[&str]) -> String {
-    let tr = |key: &str| html_escape(&settings::tr(lang, key, &[]));
-    let items = reasons.iter().fold(String::new(), |mut s, r| {
-        let _ = write!(s, "<li>{}</li>", tr(r));
-        s
-    });
-    let host = if host.is_empty() { tr("this_site") } else { html_escape(host) };
-    // Template escaped first, then the escaped host inserted in bold.
-    let desc = tr("interstitial_desc").replace("{0}", &format!("<b>{host}</b>"));
-    let (title, hint, back) = (tr("not_private_title"), tr("interstitial_hint"), tr("back_to_safety"));
-    let lang = html_escape(lang);
-    format!(
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<style>
-:root {{ color-scheme: dark; }}
-body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1b1b1f; color: #e6e6e9;
-  font: 14px -apple-system, BlinkMacSystemFont, system-ui, "Inter", "Cantarell", "Noto Sans", sans-serif; }}
-main {{ max-width: 560px; padding: 32px; }}
-.icon {{ width: 48px; height: 48px; color: #e5534b; }}
-h1 {{ font-size: 22px; margin: 16px 0 8px; }}
-p {{ color: #9a9aa3; line-height: 1.5; }}
-b {{ color: #e6e6e9; }}
-ul {{ color: #e5534b; padding-left: 20px; line-height: 1.6; }}
-button {{ margin-top: 16px; font: inherit; color: #fff; background: #5b8def; border: 0; border-radius: 8px; padding: 8px 16px; }}
-</style></head><body><main>
-<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2z"/><path d="M12 10v4M12 17.5v.01"/></svg>
-<h1>{title}</h1>
-<p>{desc}</p>
-<ul>{items}</ul>
-<p>{hint}</p>
-<button onclick="history.back()">{back}</button>
-</main></body></html>"#
-    )
-}
-
-/// Static page shown in a tab whose web process ended (rendered in the tab, no IPC). "Reload"
-/// replaces it with `url` (http(s) only: no `javascript:` / `file:` from a crafted URL); the URL
-/// is JSON-encoded for the JS string, then HTML-escaped for the attribute, so neither context
-/// can be broken out of.
-fn crash_page(lang: &str, url: &str) -> String {
-    let tr = |key: &str| html_escape(&settings::tr(lang, key, &[]));
-    let (title, desc, back) = (tr("tab_crashed_title"), tr("tab_crashed_desc"), tr("back"));
-    let lower = url.to_ascii_lowercase();
-    let reload = if lower.starts_with("https://") || lower.starts_with("http://") {
-        let target = html_escape(&format!("window.location.replace({})", js(url)));
-        format!(r#"<button class="primary" onclick="{target}">{}</button>"#, tr("crash_reload"))
-    } else {
-        String::new()
-    };
-    let shown = if url.is_empty() { String::new() } else { format!(r#"<p class="url">{}</p>"#, html_escape(url)) };
-    let lang = html_escape(lang);
-    format!(
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
-<style>
-:root {{ color-scheme: dark; }}
-body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0d11; color: #e6e6e9;
-  font: 14px -apple-system, BlinkMacSystemFont, system-ui, "Inter", "Cantarell", "Noto Sans", sans-serif; }}
-main {{ max-width: 520px; margin: 24px; padding: 32px; background: #14171f; border: 1px solid #232834; border-radius: 14px; }}
-.icon {{ width: 44px; height: 44px; color: #6366f1; }}
-h1 {{ font-size: 20px; margin: 16px 0 8px; }}
-p {{ color: #9a9aa3; line-height: 1.5; margin: 0 0 12px; }}
-.url {{ font-size: 12px; overflow-wrap: anywhere; color: #6b7080; }}
-.actions {{ display: flex; gap: 8px; margin-top: 20px; }}
-button {{ font: inherit; border-radius: 8px; padding: 8px 16px; cursor: pointer; }}
-.primary {{ color: #fff; background: #6366f1; border: 1px solid #6366f1; }}
-.secondary {{ color: #e6e6e9; background: transparent; border: 1px solid #232834; }}
-</style></head><body><main>
-<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2z"/><path d="M12 10v4M12 17.5v.01"/></svg>
-<h1>{title}</h1>
-<p>{desc}</p>
-{shown}
-<div class="actions">{reload}<button class="secondary" onclick="window.history.back()">{back}</button></div>
-</main></body></html>"#
-    )
-}
-
-/// Combined follow-up of two save requests: Quit > Lock > Nothing.
-fn stronger(a: After, b: After) -> After {
-    let rank = |x: After| match x {
-        After::Nothing => 0,
-        After::Lock => 1,
-        After::Quit => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
 }
 
 fn js(s: &str) -> String {
@@ -3177,81 +2865,6 @@ fn panel_section(arg: &str) -> &'static str {
     VALID_SECTIONS.iter().find(|s| **s == arg).copied().unwrap_or("settings")
 }
 
-/// Address of the built-in changelog (also reachable as `about:changelog`).
-const CHANGELOG_URL: &str = "crow:changelog";
-/// Gamepad test page (`gamepad.html`, driven from the isolated world by `gamepad.js`).
-const GAMEPAD_URL: &str = "crow:gamepad";
-/// Session shield dashboard (`shields.html` + `Session::shields_html`).
-const SHIELDS_URL: &str = "crow:shields";
-/// Offline game Crow Flight (`game.html`), also part of the network error page.
-const GAME_URL: &str = "crow:game";
-/// Document address of built-in pages. A secure origin, so APIs restricted to secure contexts
-/// work there (WebKit hands gamepads only to them; `about:blank` from `load_html` is not one).
-/// `.invalid` never resolves and the pages load nothing (CSP `default-src 'none'`).
-const INTERNAL_BASE: &str = "https://crow.invalid/";
-
-/// Built-in offline pages: static HTML with its own strict CSP and no script, loaded into the
-/// tab view (which has no IPC) instead of being fetched. Text is filled in `lang` here, so the
-/// tab never gets the dictionaries or `t()`. Returns the address shown for it and the HTML.
-/// `stats`: pre-rendered, escaped body of crow:shields (`Session::shields_html`).
-fn internal_page(url: &str, lang: &str, stats: &str) -> Option<(&'static str, String)> {
-    let address = internal_address(url)?;
-    let src = match address {
-        GAMEPAD_URL => include_str!("gamepad.html"),
-        SHIELDS_URL => include_str!("shields.html"),
-        GAME_URL => return Some((address, game_page(lang, None))),
-        _ => include_str!("changelog.html"),
-    };
-    Some((address, localize_page(src, lang).replace("<!--STATS-->", stats)))
-}
-
-fn internal_address(url: &str) -> Option<&'static str> {
-    match url.trim().to_ascii_lowercase().as_str() {
-        "crow:changelog" | "about:changelog" => Some(CHANGELOG_URL),
-        "crow:gamepad" | "about:gamepad" => Some(GAMEPAD_URL),
-        "crow:shields" | "about:shields" => Some(SHIELDS_URL),
-        "crow:game" | "about:game" => Some(GAME_URL),
-        _ => None,
-    }
-}
-
-fn is_internal(url: &str) -> bool {
-    internal_address(url).is_some()
-}
-
-/// Crow Flight; with `error` (reason key, failed URL) it is the network error page: the card
-/// on top offers a retry (http(s) only) and starts the game in place. Values are escaped.
-fn game_page(lang: &str, error: Option<(&str, &str)>) -> String {
-    let page = localize_page(include_str!("game.html"), lang);
-    let Some((reason, url)) = error else { return page.replace("<!--ERROR-->", "") };
-    let tr = |key: &str| html_escape(&settings::tr(lang, key, &[]));
-    let lower = url.to_ascii_lowercase();
-    let retry = if lower.starts_with("https://") || lower.starts_with("http://") {
-        format!(r#"<a class="btn" href="{}">{}</a>"#, html_escape(url), tr("net_retry"))
-    } else {
-        String::new()
-    };
-    let card = format!(
-        r#"<div id="err"><div class="card">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.8a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 9-2.6M8.5 16.1a5 5 0 0 1 4-1M12 20h.01"/><path d="M3 3l18 18"/></svg>
-<h1>{}</h1><p>{}</p><p class="url">{}</p>
-<div class="actions"><button id="play" class="btn primary">{}</button>{retry}</div>
-</div></div>"#,
-        tr("net_title"),
-        tr(reason),
-        html_escape(url),
-        tr("net_play"),
-    );
-    page.replacen("<body>", r#"<body class="err">"#, 1).replace("<!--ERROR-->", &card)
-}
-
-/// Isolated-world driver of `crow:gamepad`; `enabled` = the setting (off: shows that instead).
-fn gamepad_diag_js(enabled: bool) -> String {
-    include_str!("gamepad.js")
-        .replace("/*ENABLED*/false", if enabled { "true" } else { "false" })
-        .replace("/*PAD_ID*/''", &js(adblock::PAD_ID))
-}
-
 /// Random per-session name for the gamepad shim's event: pages cannot subscribe to it.
 fn pad_event_name() -> String {
     use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
@@ -3263,84 +2876,3 @@ fn pad_event_name() -> String {
     })
 }
 
-/// Replaces `{{key}}` with the escaped translation (`**bold**` → `<b>`, `` `code` `` →
-/// `<code>`) and `{{@lang}}` with the language code.
-fn localize_page(src: &str, lang: &str) -> String {
-    let mut out = String::with_capacity(src.len() * 2);
-    let mut rest = src;
-    while let Some(i) = rest.find("{{") {
-        let Some(j) = rest[i..].find("}}") else { break };
-        out.push_str(&rest[..i]);
-        match &rest[i + 2..i + j] {
-            "@lang" => out.push_str(&html_escape(lang)),
-            key => out.push_str(&markup(&html_escape(&settings::tr(lang, key, &[])))),
-        }
-        rest = &rest[i + j + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Inline markup of already escaped text: `**bold**` and `` `code` ``.
-fn markup(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 32);
-    for (i, part) in s.split("**").enumerate() {
-        let bold = i % 2 == 1;
-        if bold {
-            out.push_str("<b>");
-        }
-        for (j, p) in part.split('`').enumerate() {
-            if j % 2 == 1 {
-                out.push_str("<code>");
-                out.push_str(p);
-                out.push_str("</code>");
-            } else {
-                out.push_str(p);
-            }
-        }
-        if bold {
-            out.push_str("</b>");
-        }
-    }
-    out
-}
-
-fn to_url(input: &str, search_prefix: &str) -> String {
-    // Explicit schemes are navigated as typed, never sent to the search engine.
-    const SCHEMES: &[&str] = &[
-        "http://", "https://", "file:", "about:", "data:", "blob:", "mailto:",
-    ];
-    let lower = input.to_ascii_lowercase();
-    if SCHEMES.iter().any(|s| lower.starts_with(s)) {
-        return input.to_string();
-    }
-    let host = input.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match host.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => host,
-    }
-    .to_ascii_lowercase();
-    // Local dev servers and mDNS hosts usually have no TLS.
-    #[allow(clippy::case_sensitive_file_extension_comparisons)] // host is already lowercased, not a file
-    let local =
-        matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".local");
-    if !input.contains(' ') && local {
-        format!("http://{input}")
-    } else if !input.contains(' ') && input.contains('.') {
-        format!("https://{input}")
-    } else {
-        let mut q = String::from(search_prefix);
-        for b in input.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    q.push(b as char);
-                }
-                b' ' => q.push('+'),
-                _ => {
-                    let _ = write!(q, "%{b:02X}");
-                }
-            }
-        }
-        q
-    }
-}

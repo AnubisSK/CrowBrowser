@@ -1,7 +1,14 @@
 //! WebKitGTK glue (Linux), same API as `wk.rs`: shared ephemeral context, cookie export/import,
 //! content filters (same JSON rule format as Safari), downloads, window chrome and shortcuts.
 
-use crate::vault::CookieRec;
+use crate::{
+    backend::{BackendError, TabViewSpec, UiViewSpec, WebViewBackend, is_allowed_tab_url},
+    protocol::{AppEvent, Container, TabId, TlsState, ViewId},
+    vault::CookieRec,
+};
+use std::collections::HashMap;
+use tao::event_loop::EventLoopProxy;
+use wry::{PageLoadEvent, RGBA, dpi};
 use gtk::{
     gdk, gio,
     glib::{self, translate::FromGlibPtrContainer},
@@ -29,23 +36,11 @@ use wry::{
 };
 
 /// The shared ephemeral WebKitWebContext: nothing written to disk by WebKit.
-pub type Store = WebContext;
+type Store = WebContext;
 /// Certificate failure callback: tab, refused URL, reasons.
 type TlsHandler = dyn Fn(u32, String, Vec<&'static str>);
 /// Tabs are created related to an existing view, which puts them in the shared context.
-pub struct Config(webkit2gtk::WebView);
-
-/// Engine-confirmed connection security of a committed page.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Tls {
-    /// Certificate validated by WebKit, no insecure subresources.
-    Secure,
-    /// Valid certificate, but HTTP content on the page (not detected on Linux).
-    #[allow(dead_code)]
-    Mixed,
-    /// No validated certificate (certificate errors, or not HTTPS).
-    Unverified,
-}
+struct Config(webkit2gtk::WebView);
 
 // String results of `eval_isolated` (javascriptcore-rs is not a direct dependency).
 #[link(name = "javascriptcoregtk-4.1")]
@@ -179,13 +174,13 @@ fn root() -> webkit2gtk::WebView {
     root_of(&ROOT)
 }
 
-pub fn new_store() -> Store {
+fn new_store() -> Store {
     root().context().expect("webkit context")
 }
 
 /// Separate ephemeral context of a container (own cookies, storage, cache, network process),
 /// with the same download prompt as the shared one.
-pub fn new_container_store() -> Store {
+fn new_container_store() -> Store {
     let ctx = ephemeral_context();
     if let Some(hook) = DOWNLOAD_HOOK.with(|h| h.borrow().clone()) {
         hook(&ctx);
@@ -195,27 +190,27 @@ pub fn new_container_store() -> Store {
 }
 
 /// Forgets the container's root view; the context goes with its last tab.
-pub fn drop_container_store(store: &Store) {
+fn drop_container_store(store: &Store) {
     CONTAINER_ROOTS.with(|r| r.borrow_mut().retain(|v| v.context().as_ref() != Some(store)));
 }
 
 /// No picture-in-picture in WebKitGTK.
-pub const PIP: bool = false;
+const PIP: bool = false;
 
 /// Not reported by WebKitGTK (see `BLOCK_STATS`).
-pub fn take_blocked_hosts() -> Vec<(String, u32)> {
+fn take_blocked_hosts() -> Vec<(String, u32)> {
     Vec::new()
 }
 
 /// WebKitGTK 2.40 has no gamepad switch (`WebKitFeature` is 2.42+): the page shim replaces the
 /// API with Crow's bridge (`gamepad.rs`) and drops WebKit's own gamepad events.
-pub fn config(store: &Store, _adblock: bool) -> Config {
+fn config(store: &Store, _adblock: bool) -> Config {
     let container = CONTAINER_ROOTS.with(|r| r.borrow().iter().find(|v| v.context().as_ref() == Some(store)).cloned());
     Config(container.unwrap_or_else(root))
 }
 
 /// window.open target: must be related to the opener so `window.opener` keeps working.
-pub fn popup_config(features: NewWindowFeatures) -> Config {
+fn popup_config(features: NewWindowFeatures) -> Config {
     Config(features.opener.webview)
 }
 
@@ -230,7 +225,7 @@ const USER_AGENT: &str =
 /// `incognito` only stops wry from creating a throwaway *persistent* context (which would write
 /// HSTS/storage files to disk); the related view decides the context actually used.
 /// `page_js`: the page-world shim (`adblock::defuser`), injected into every frame.
-pub fn builder<'a>(config: Config, page_js: String) -> WebViewBuilder<'a> {
+fn builder<'a>(config: Config, page_js: String) -> WebViewBuilder<'a> {
     WebViewBuilder::new()
         .with_incognito(true)
         .with_related_view(config.0)
@@ -238,13 +233,13 @@ pub fn builder<'a>(config: Config, page_js: String) -> WebViewBuilder<'a> {
         .with_initialization_script_for_main_only(page_js, false)
 }
 
-pub fn ui_builder<'a>() -> WebViewBuilder<'a> {
+fn ui_builder<'a>() -> WebViewBuilder<'a> {
     WebViewBuilder::new().with_incognito(true).with_related_view(root_of(&UI_ROOT))
 }
 
 /// Views live in a GtkLayout (requests no size, so the window stays freely resizable);
 /// position and size are managed by `set_bounds`.
-pub fn attach(b: WebViewBuilder, rect: Rect, _window: &Window) -> wry::Result<WebView> {
+fn attach(b: WebViewBuilder, rect: Rect, _window: &Window) -> wry::Result<WebView> {
     let layout = LAYOUT.with(|l| l.borrow().clone()).expect("init_window not called");
     let v = b.build_gtk(&layout)?;
     let w = v.webview();
@@ -298,13 +293,13 @@ fn start_downloads(w: &webkit2gtk::WebView, d: &webkit2gtk::PolicyDecision, t: P
 }
 
 /// Built-in page `html` under the document address `base` (see `app::INTERNAL_BASE`).
-pub fn load_internal(v: &WebView, html: &str, base: &str) {
+fn load_internal(v: &WebView, html: &str, base: &str) {
     v.webview().load_html(html, Some(base));
 }
 
 /// Runs `js` at document start in every frame of `v`, in Crow's isolated JS world (see
 /// `eval_isolated`). Called before the view's first load.
-pub fn add_isolated_script(v: &WebView, js: &str) {
+fn add_isolated_script(v: &WebView, js: &str) {
     let Some(manager) = v.webview().user_content_manager() else { return };
     let script = webkit2gtk::UserScript::for_world(
         js,
@@ -319,7 +314,7 @@ pub fn add_isolated_script(v: &WebView, js: &str) {
 
 /// Runs `js` in the main frame in Crow's own JS world: same DOM, but globals set there are
 /// invisible to the page's scripts. `done` gets the result if it is a string, else "".
-pub fn eval_isolated(v: &WebView, js: &str, done: impl FnOnce(String) + 'static) {
+fn eval_isolated(v: &WebView, js: &str, done: impl FnOnce(String) + 'static) {
     v.webview().evaluate_javascript(js, Some("crow"), None, None::<&gio::Cancellable>, move |res| {
         let s = res
             .ok()
@@ -336,11 +331,11 @@ pub fn eval_isolated(v: &WebView, js: &str, done: impl FnOnce(String) + 'static)
 }
 
 /// GTK's move drag checks the pointer itself; nothing to guard here.
-pub fn left_button_down() -> bool {
+fn left_button_down() -> bool {
     true
 }
 
-pub fn set_bounds(v: &WebView, rect: Rect) {
+fn set_bounds(v: &WebView, rect: Rect) {
     let w = v.webview();
     let scale = w.scale_factor() as f64;
     let (x, y): (i32, i32) = rect.position.to_logical::<i32>(scale).into();
@@ -351,11 +346,11 @@ pub fn set_bounds(v: &WebView, rect: Rect) {
     w.set_size_request(width.max(1), height.max(1));
 }
 
-pub fn popup_response(v: &WebView) -> NewWindowResponse {
+fn popup_response(v: &WebView) -> NewWindowResponse {
     NewWindowResponse::Create { webview: v.webview() }
 }
 
-pub fn set_rules(v: &WebView, on: bool) {
+fn set_rules(v: &WebView, on: bool) {
     let Some(manager) = v.webview().user_content_manager() else { return };
     manager.remove_all_filters();
     if on {
@@ -408,7 +403,7 @@ fn keep_rules(id: &'static str, f: *mut c_void) {
 }
 
 /// Compiles rule list `id` (stored on disk by WebKit, reused via `load_rules`).
-pub fn compile_rules(id: &'static str, json: String, done: impl Fn() + 'static) {
+fn compile_rules(id: &'static str, json: String, done: impl Fn() + 'static) {
     let (Some(store), Ok(cid)) = (filter_store(), CString::new(id)) else { return };
     let bytes = glib::Bytes::from_owned(json.into_bytes());
     unsafe {
@@ -436,7 +431,7 @@ pub fn compile_rules(id: &'static str, json: String, done: impl Fn() + 'static) 
 }
 
 /// Loads the previously compiled list `id`; `fail` if the store no longer has it.
-pub fn load_rules(id: &'static str, ok: impl Fn() + 'static, fail: impl Fn() + 'static) {
+fn load_rules(id: &'static str, ok: impl Fn() + 'static, fail: impl Fn() + 'static) {
     let (Some(store), Ok(cid)) = (filter_store(), CString::new(id)) else { return fail() };
     unsafe {
         let data = finish_data(move |src, res| {
@@ -457,7 +452,7 @@ pub fn load_rules(id: &'static str, ok: impl Fn() + 'static, fail: impl Fn() + '
 }
 
 /// Disabled list: forgotten here and removed from the store.
-pub fn drop_rules(id: &'static str) {
+fn drop_rules(id: &'static str) {
     RULES.with(|r| r.borrow_mut().retain(|(i, _)| *i != id));
     let (Some(store), Ok(cid)) = (filter_store(), CString::new(id)) else { return };
     unsafe {
@@ -478,12 +473,11 @@ fn same_site_str(p: soup::SameSitePolicy) -> Option<String> {
 }
 
 /// WebKitGTK has no API reporting content-filter actions: blocked loads are not counted.
-pub const BLOCK_STATS: bool = false;
+const BLOCK_STATS: bool = false;
 
-pub fn on_blocked(_f: impl Fn() + 'static) {}
 
 /// Called when a navigation is refused because of the server certificate (tab, URL, reasons).
-pub fn on_tls_error(f: impl Fn(u32, String, Vec<&'static str>) + 'static) {
+fn on_tls_error(f: impl Fn(u32, String, Vec<&'static str>) + 'static) {
     ON_TLS.with(|o| *o.borrow_mut() = Some(Rc::new(f)));
 }
 
@@ -503,7 +497,7 @@ fn tls_reasons(flags: gio::TlsCertificateFlags) -> Vec<&'static str> {
 }
 
 /// The main page of a tab could not be loaded (network): `f` gets tab, URL and reason.
-pub fn on_net_error(f: impl Fn(u32, String, &'static str) + 'static) {
+fn on_net_error(f: impl Fn(u32, String, &'static str) + 'static) {
     ON_NET_ERROR.with(|o| *o.borrow_mut() = Some(Rc::new(f)));
 }
 
@@ -521,14 +515,14 @@ fn net_reason(e: &glib::Error) -> Option<&'static str> {
             Some(Io::TimedOut) => "net_timeout",
             Some(Io::ConnectionRefused) => "net_refused",
             Some(Io::NetworkUnreachable | Io::HostUnreachable) => "net_offline",
-            Some(Io::ConnectionClosed | Io::BrokenPipe) => "net_lost",
+            Some(Io::Closed | Io::BrokenPipe) => "net_lost",
             _ => "net_generic",
         }
     })
 }
 
 /// Web content process of a tab ended (crash, out of memory, WebGL hang): `f` gets the tab.
-pub fn on_crash(f: impl Fn(u32) + 'static) {
+fn on_crash(f: impl Fn(u32) + 'static) {
     ON_CRASH.with(|o| *o.borrow_mut() = Some(Rc::new(f)));
 }
 
@@ -536,7 +530,7 @@ pub fn on_crash(f: impl Fn(u32) + 'static) {
 /// `root_of`), so the load is already refused; returning true suppresses WebKit's own error page
 /// in favor of Crow's interstitial. Web process crashes are reported too (not Crow's own
 /// `terminate_web_process`, which it never calls).
-pub fn watch(v: &WebView, tab: u32) {
+fn watch(v: &WebView, tab: u32) {
     watch_fullscreen(v, tab);
     v.webview().connect_web_process_terminated(move |_, reason| {
         let why = match reason {
@@ -568,7 +562,7 @@ pub fn watch(v: &WebView, tab: u32) {
 
 /// Element fullscreen (video players): the app is told so it can give the tab view the whole
 /// window (it otherwise stays under the toolbar inside the layout).
-pub fn on_fullscreen(f: impl Fn(u32, bool) + 'static) {
+fn on_fullscreen(f: impl Fn(u32, bool) + 'static) {
     ON_FULLSCREEN.with(|o| *o.borrow_mut() = Some(Rc::new(f)));
 }
 
@@ -599,7 +593,7 @@ fn watch_fullscreen(v: &WebView, tab: u32) {
 
 /// Tab is closing/unloading: detach the view from the layout before wry destroys it, so no
 /// container reference keeps the WebKitWebView (and its web process) alive.
-pub fn forget(v: &WebView) {
+fn forget(v: &WebView) {
     let wv = v.webview();
     if let Some(layout) = LAYOUT.with(|l| l.borrow().clone())
         && wv.parent().is_some()
@@ -613,18 +607,18 @@ pub fn forget(v: &WebView) {
 
 /// TLS state of the committed page as verified by WebKit (never inferred from the URL).
 /// Mixed content is not reported by WebKitGTK.
-pub fn tls(v: &WebView) -> Tls {
+fn tls(v: &WebView) -> TlsState {
     match v.webview().tls_info() {
-        Some((_, flags)) if flags.is_empty() => Tls::Secure,
-        _ => Tls::Unverified,
+        Some((_, flags)) if flags.is_empty() => TlsState::Secure,
+        _ => TlsState::Unverified,
     }
 }
 
-pub fn take_blocked() -> Vec<(u32, u32)> {
+fn take_blocked() -> Vec<(u32, u32)> {
     Vec::new()
 }
 
-pub fn export_cookies(store: &Store, done: impl Fn(Vec<CookieRec>) + 'static) {
+fn export_cookies(store: &Store, done: impl Fn(Vec<CookieRec>) + 'static) {
     let Some(cm) = store.website_data_manager().and_then(|m| m.cookie_manager()) else {
         return done(Vec::new());
     };
@@ -661,7 +655,7 @@ pub fn export_cookies(store: &Store, done: impl Fn(Vec<CookieRec>) + 'static) {
     }
 }
 
-pub fn import_cookies(store: &Store, cookies: &[CookieRec], done: impl Fn() + 'static) {
+fn import_cookies(store: &Store, cookies: &[CookieRec], done: impl Fn() + 'static) {
     let now = crate::vault::now_ms() as f64 / 1000.0;
     let list: Vec<_> = cookies
         .iter()
@@ -702,7 +696,7 @@ fn to_soup_cookie(c: &CookieRec) -> soup::Cookie {
 }
 
 /// Removes the given cookies from WebKit (site-info "clear cookies").
-pub fn delete_cookies(store: &Store, cookies: &[CookieRec], done: impl Fn() + 'static) {
+fn delete_cookies(store: &Store, cookies: &[CookieRec], done: impl Fn() + 'static) {
     let cm = store.website_data_manager().and_then(|m| m.cookie_manager());
     let (Some(cm), false) = (cm, cookies.is_empty()) else {
         done();
@@ -722,7 +716,7 @@ pub fn delete_cookies(store: &Store, cookies: &[CookieRec], done: impl Fn() + 's
 }
 
 /// Server certificate chain (DER, leaf first) and TLS problems of the committed page.
-pub fn cert_chain(v: &WebView) -> Option<(Vec<Vec<u8>>, Vec<&'static str>)> {
+fn cert_chain(v: &WebView) -> Option<(Vec<Vec<u8>>, Vec<&'static str>)> {
     let (cert, flags) = v.webview().tls_info()?;
     let mut chain = Vec::new();
     let mut next = Some(cert);
@@ -747,7 +741,7 @@ pub fn cert_chain(v: &WebView) -> Option<(Vec<Vec<u8>>, Vec<&'static str>)> {
 }
 
 /// Wipes cookies, cache, storage and credentials from the in-memory store; `done` runs after.
-pub fn clear_store(store: &Store, done: impl FnOnce() + 'static) {
+fn clear_store(store: &Store, done: impl FnOnce() + 'static) {
     let Some(m) = store.website_data_manager() else { return done() };
     let all = WebsiteDataTypes::ALL.bits();
     let data = finish_data(move |_, _| done());
@@ -770,7 +764,7 @@ pub fn download_dir() -> PathBuf {
 
 /// Registered once on the shared context (wry would add one handler per webview).
 /// Nothing is written until the user approves the prompt (`ask` → `decide_download`).
-pub fn watch_downloads(
+fn watch_downloads(
     store: &Store,
     ask: impl Fn(u32, String, String) + 'static,
     started: impl Fn(String, PathBuf) + 'static,
@@ -905,7 +899,7 @@ fn is_dark_name(name: &str) -> bool {
 }
 
 /// WebKitGTK derives `prefers-color-scheme` (pages and browser UI) from these GTK settings.
-pub fn set_theme(window: &Window, theme: Option<Theme>) {
+fn set_theme(window: &Window, theme: Option<Theme>) {
     let Some(s) = gtk::Settings::default() else { return };
     let (name, dark) = THEME.with(|t| {
         t.borrow_mut()
@@ -936,7 +930,7 @@ pub fn set_theme(window: &Window, theme: Option<Theme>) {
     }
 }
 
-pub fn is_light(_window: &Window) -> bool {
+fn is_light(_window: &Window) -> bool {
     let Some(s) = gtk::Settings::default() else { return false };
     let env_dark = std::env::var("GTK_THEME").is_ok_and(|t| is_dark_name(&t));
     let name_dark = s.gtk_theme_name().is_some_and(|n| is_dark_name(&n));
@@ -949,7 +943,7 @@ pub fn native_decorations() -> bool {
 }
 
 /// Adapts the macOS-written browser UI: shortcut labels, paths, drawn window controls.
-pub fn ui_html(html: String) -> String {
+fn ui_html(html: String) -> String {
     const MAP: &[(&str, &str)] = &[
         ("⌃⌘L", "Ctrl+Shift+L"),
         ("⌘⌥B", "Ctrl+Shift+B"),
@@ -994,7 +988,7 @@ fn file_uri(path: &str) -> String {
 }
 
 /// Answer to the download prompt: set the destination (starts writing) or cancel.
-pub fn decide_download(key: u32, allow: bool, _url: &str, _view: Option<&WebView>) {
+fn decide_download(key: u32, allow: bool, _url: &str, _view: Option<&WebView>) {
     let d = ASKING.with(|a| {
         let mut a = a.borrow_mut();
         let i = a.iter().position(|(k, ..)| *k == key)?;
@@ -1018,7 +1012,7 @@ pub fn decide_download(key: u32, allow: bool, _url: &str, _view: Option<&WebView
 
 /// Never opens/executes a downloaded file: highlights it in the file manager (FileManager1),
 /// falls back to opening its parent folder.
-pub fn reveal(path: &str) {
+fn reveal(path: &str) {
     let path = path.to_string();
     std::thread::spawn(move || {
         let ok = std::process::Command::new("dbus-send")
@@ -1040,4 +1034,451 @@ pub fn reveal(path: &str) {
             let _ = std::process::Command::new("xdg-open").arg(dir).status();
         }
     });
+}
+
+struct GtkShared {
+    window: Window,
+    proxy: EventLoopProxy<AppEvent>,
+    next_tab_id: Cell<TabId>,
+    adblock_default: Cell<bool>,
+    page_js: RefCell<String>,
+    isolated_js: RefCell<String>,
+    pending_popups: RefCell<Vec<(TabId, WebView)>>,
+}
+
+impl GtkShared {
+    fn next_tab(&self) -> TabId {
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
+        id
+    }
+
+    fn default_bg(&self) -> RGBA {
+        if is_light(&self.window) {
+            (0xf4, 0xf4, 0xf6, 0xff)
+        } else {
+            (0x1f, 0x1f, 0x23, 0xff)
+        }
+    }
+
+    fn popup_rect(&self) -> Rect {
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<f64>(self.window.scale_factor());
+        let top = 76.0;
+        Rect {
+            position: dpi::LogicalPosition::new(0.0, top).into(),
+            size: dpi::LogicalSize::new(size.width, (size.height - top).max(0.0)).into(),
+        }
+    }
+
+    fn build_tab_view(
+        self: &Rc<Self>,
+        id: TabId,
+        url: Option<&str>,
+        cfg: Config,
+        rect: Rect,
+        bg: RGBA,
+        blocking: bool,
+    ) -> wry::Result<WebView> {
+        let (p1, p2) = (self.proxy.clone(), self.proxy.clone());
+        let shared = Rc::clone(self);
+        let b = builder(cfg, self.page_js.borrow().clone())
+            .with_background_color(bg)
+            .with_navigation_handler(|url| is_allowed_tab_url(&url))
+            .with_on_page_load_handler(move |ev, url| {
+                let started = matches!(ev, PageLoadEvent::Started);
+                let _ = p1.send_event(AppEvent::PageLoad { tab: id, started, url });
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p2.send_event(AppEvent::Title { tab: id, title });
+            })
+            .with_new_window_req_handler(move |url, features| shared.handle_popup(id, url, features));
+        let view = attach(b, rect, &self.window)?;
+        set_rules(&view, blocking);
+        watch(&view, id);
+        let iso = self.isolated_js.borrow();
+        if !iso.is_empty() {
+            add_isolated_script(&view, &iso);
+        }
+        drop(iso);
+        if let Some(url) = url {
+            view.load_url(url)?;
+        }
+        Ok(view)
+    }
+
+    fn handle_popup(
+        self: &Rc<Self>,
+        opener: TabId,
+        url: String,
+        features: NewWindowFeatures,
+    ) -> NewWindowResponse {
+        let id = self.next_tab();
+        let rect = self.popup_rect();
+        let bg = self.default_bg();
+        if let Ok(view) = self.build_tab_view(
+            id,
+            None,
+            popup_config(features),
+            rect,
+            bg,
+            self.adblock_default.get(),
+        ) {
+            let response = popup_response(&view);
+            self.pending_popups.borrow_mut().push((id, view));
+            let _ = self.proxy.send_event(AppEvent::AdoptTab { id, opener });
+            response
+        } else {
+            let _ = self.proxy.send_event(AppEvent::NewTab(url));
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+/// WebKitGTK implementation of `WebViewBackend` (Linux).
+pub struct LinuxGtkBackend {
+    shared: Rc<GtkShared>,
+    next_view_id: u64,
+    views: HashMap<ViewId, WebView>,
+    default_store: Store,
+    containers: HashMap<Container, Store>,
+}
+
+impl LinuxGtkBackend {
+    pub fn new(window: Window, proxy: EventLoopProxy<AppEvent>) -> Self {
+        let p = proxy.clone();
+        on_fullscreen(move |tab, on| {
+            let _ = p.send_event(AppEvent::Fullscreen { tab, on });
+        });
+        let p = proxy.clone();
+        on_tls_error(move |tab, url, reasons| {
+            let _ = p.send_event(AppEvent::TlsError { tab, url, reasons });
+        });
+        let p = proxy.clone();
+        on_net_error(move |tab, url, reason| {
+            let _ = p.send_event(AppEvent::NetError { tab, url, reason });
+        });
+        let p = proxy.clone();
+        on_crash(move |tab_id| {
+            let _ = p.send_event(AppEvent::WebProcessTerminated { tab_id });
+        });
+        let default_store = new_store();
+        let (p0, p1, p2) = (proxy.clone(), proxy.clone(), proxy.clone());
+        watch_downloads(
+            &default_store,
+            move |key, url, name| {
+                let _ = p0.send_event(AppEvent::DownloadAsk {
+                    key,
+                    tab: None,
+                    url,
+                    name,
+                });
+            },
+            move |url, path| {
+                let _ = p1.send_event(AppEvent::DownloadStarted { url, path });
+            },
+            move |url, ok| {
+                let _ = p2.send_event(AppEvent::DownloadDone { url, ok });
+            },
+        );
+        Self {
+            shared: Rc::new(GtkShared {
+                window,
+                proxy,
+                next_tab_id: Cell::new(1),
+                adblock_default: Cell::new(true),
+                page_js: RefCell::new(String::new()),
+                isolated_js: RefCell::new(String::new()),
+                pending_popups: RefCell::new(Vec::new()),
+            }),
+            next_view_id: 1,
+            views: HashMap::new(),
+            default_store,
+            containers: HashMap::new(),
+        }
+    }
+
+    fn alloc_view_id(&mut self) -> ViewId {
+        let id = ViewId(self.next_view_id);
+        self.next_view_id += 1;
+        id
+    }
+
+    fn store_for(&mut self, container: Container) -> Store {
+        if container == Container::Default {
+            return self.default_store.clone();
+        }
+        self.containers
+            .entry(container)
+            .or_insert_with(new_container_store)
+            .clone()
+    }
+}
+
+impl Drop for LinuxGtkBackend {
+    fn drop(&mut self) {
+        for (_, v) in self.views.drain() {
+            forget(&v);
+        }
+        for (_, store) in self.containers.drain() {
+            drop_container_store(&store);
+        }
+    }
+}
+
+impl WebViewBackend for LinuxGtkBackend {
+    fn supports_pip(&self) -> bool {
+        PIP
+    }
+
+    fn supports_block_stats(&self) -> bool {
+        BLOCK_STATS
+    }
+
+    fn window(&self) -> &Window {
+        &self.shared.window
+    }
+
+    fn set_theme(&self, theme: Option<Theme>) {
+        set_theme(&self.shared.window, theme);
+    }
+
+    fn is_light_theme(&self) -> bool {
+        is_light(&self.shared.window)
+    }
+
+    fn left_button_down(&self) -> bool {
+        left_button_down()
+    }
+
+    fn reveal_file(&self, path: &str) {
+        reveal(path);
+    }
+
+    fn next_tab_id(&self) -> TabId {
+        self.shared.next_tab()
+    }
+
+    fn set_defuser_script(&mut self, page_js: String) {
+        *self.shared.page_js.borrow_mut() = page_js;
+    }
+
+    fn set_isolated_script(&mut self, isolated_js: String) {
+        *self.shared.isolated_js.borrow_mut() = isolated_js;
+    }
+
+    fn set_adblock_default(&self, enabled: bool) {
+        self.shared.adblock_default.set(enabled);
+    }
+
+    fn create_tab_view(&mut self, spec: TabViewSpec) -> Result<ViewId, BackendError> {
+        let store = self.store_for(spec.container);
+        let cfg = config(&store, spec.adblock);
+        let view = self.shared.build_tab_view(
+            spec.tab_id,
+            spec.url.as_deref(),
+            cfg,
+            spec.rect,
+            spec.background,
+            spec.adblock,
+        )?;
+        let id = self.alloc_view_id();
+        self.views.insert(id, view);
+        Ok(id)
+    }
+
+    fn adopt_popup(&mut self, tab_id: TabId) -> Option<ViewId> {
+        let view = {
+            let mut pending = self.shared.pending_popups.borrow_mut();
+            let i = pending.iter().position(|(pid, _)| *pid == tab_id)?;
+            pending.remove(i).1
+        };
+        let id = self.alloc_view_id();
+        self.views.insert(id, view);
+        Some(id)
+    }
+
+    fn create_ui_view(&mut self, spec: UiViewSpec) -> Result<ViewId, BackendError> {
+        let p = self.shared.proxy.clone();
+        let origin = spec.origin;
+        let b = ui_builder()
+            .with_html(ui_html(spec.html))
+            .with_background_color(spec.background)
+            .with_focused(spec.focused)
+            .with_navigation_handler(|url| url == "about:blank")
+            .with_ipc_handler(move |req| {
+                let _ = p.send_event(AppEvent::Ipc {
+                    origin,
+                    payload: req.into_body(),
+                });
+            });
+        let view = attach(b, spec.rect, &self.shared.window)?;
+        let id = self.alloc_view_id();
+        self.views.insert(id, view);
+        Ok(id)
+    }
+
+    fn destroy_view(&mut self, id: ViewId) {
+        if let Some(v) = self.views.remove(&id) {
+            forget(&v);
+        }
+    }
+
+    fn set_bounds(&self, id: ViewId, rect: Rect) {
+        if let Some(v) = self.views.get(&id) {
+            set_bounds(v, rect);
+        }
+    }
+
+    fn set_visible(&self, id: ViewId, visible: bool) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.set_visible(visible);
+        }
+    }
+
+    fn focus(&self, id: ViewId) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.focus();
+        }
+    }
+
+    fn set_background_color(&self, id: ViewId, color: RGBA) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.set_background_color(color);
+        }
+    }
+
+    fn zoom(&self, id: ViewId, factor: f64) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.zoom(factor);
+        }
+    }
+
+    fn load_url(&self, id: ViewId, url: &str) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.load_url(url);
+        }
+    }
+
+    fn load_html(&self, id: ViewId, html: &str) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.load_html(html);
+        }
+    }
+
+    fn load_internal_html(&self, id: ViewId, html: &str, base_url: &str) {
+        if let Some(v) = self.views.get(&id) {
+            load_internal(v, html, base_url);
+        }
+    }
+
+    fn reload(&self, id: ViewId) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.reload();
+        }
+    }
+
+    fn eval(&self, id: ViewId, script: &str) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.evaluate_script(script);
+        }
+    }
+
+    fn eval_with_callback(
+        &self,
+        id: ViewId,
+        script: &str,
+        done: Box<dyn Fn(String) + Send + 'static>,
+    ) {
+        if let Some(v) = self.views.get(&id) {
+            let _ = v.evaluate_script_with_callback(script, move |res| done(res));
+        }
+    }
+
+    fn eval_isolated(&self, id: ViewId, script: &str, done: Box<dyn FnOnce(String) + 'static>) {
+        if let Some(v) = self.views.get(&id) {
+            eval_isolated(v, script, done);
+        }
+    }
+
+    fn tls_state(&self, id: ViewId) -> TlsState {
+        self.views.get(&id).map_or(TlsState::Unverified, tls)
+    }
+
+    fn cert_chain(&self, id: ViewId) -> Option<(Vec<Vec<u8>>, Vec<&'static str>)> {
+        self.views.get(&id).and_then(cert_chain)
+    }
+
+    fn set_content_rules(&self, id: ViewId, enabled: bool) {
+        if let Some(v) = self.views.get(&id) {
+            set_rules(v, enabled);
+        }
+    }
+
+    fn compile_rules(&self, list_id: &'static str, json: String, done: Box<dyn Fn() + 'static>) {
+        compile_rules(list_id, json, move || done());
+    }
+
+    fn load_rules(
+        &self,
+        list_id: &'static str,
+        ok: Box<dyn Fn() + 'static>,
+        fail: Box<dyn Fn() + 'static>,
+    ) {
+        load_rules(list_id, move || ok(), move || fail());
+    }
+
+    fn drop_rules(&self, list_id: &'static str) {
+        drop_rules(list_id);
+    }
+
+    fn take_blocked(&self) -> (Vec<(TabId, u32)>, Vec<(String, u32)>) {
+        (take_blocked(), take_blocked_hosts())
+    }
+
+    fn init_default_store(&mut self) {
+        // On WebKitGTK, `default_store` stays bound to the single ephemeral `ROOT` context
+        // (with download hooks already attached) and is wiped on lock.
+    }
+
+    fn drop_default_store(&mut self) {
+        clear_store(&self.default_store, || {});
+    }
+
+    fn drop_container(&mut self, container: Container) {
+        if let Some(store) = self.containers.remove(&container) {
+            clear_store(&store, || {});
+            drop_container_store(&store);
+        }
+    }
+
+    fn drop_all_containers(&mut self) {
+        for (_, store) in self.containers.drain() {
+            clear_store(&store, || {});
+            drop_container_store(&store);
+        }
+    }
+
+    fn export_cookies(&self, done: Box<dyn Fn(Vec<CookieRec>) + 'static>) {
+        export_cookies(&self.default_store, move |c| done(c));
+    }
+
+    fn import_cookies(&self, cookies: &[CookieRec], done: Box<dyn Fn() + 'static>) {
+        import_cookies(&self.default_store, cookies, move || done());
+    }
+
+    fn delete_cookies(&self, cookies: &[CookieRec], done: Box<dyn Fn() + 'static>) {
+        delete_cookies(&self.default_store, cookies, move || done());
+    }
+
+    fn clear_default_store(&self, done: Box<dyn FnOnce() + 'static>) {
+        clear_store(&self.default_store, done);
+    }
+
+    fn decide_download(&self, key: u32, allow: bool, url: &str, view: Option<ViewId>) {
+        let v = view.and_then(|id| self.views.get(&id));
+        decide_download(key, allow, url, v);
+    }
 }

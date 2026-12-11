@@ -6,7 +6,7 @@
 //! own run-loop thread until exit, so the bridge is started once (when some site may use gamepads)
 //! and never recreated. Dropping the bridge stops and joins the worker.
 
-use crate::{adblock::PAD_ID, app::UserEvent};
+use crate::{adblock::PAD_ID, protocol::AppEvent};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, MappingSource};
 use serde::Serialize;
 use std::{
@@ -92,7 +92,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn start(proxy: EventLoopProxy<AppEvent>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let resync = Arc::new(AtomicBool::new(false));
@@ -142,7 +142,7 @@ struct Worker {
     active: Arc<AtomicBool>,
     resync: Arc<AtomicBool>,
     pads: Arc<Mutex<Vec<PadInfo>>>,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<AppEvent>,
 }
 
 impl Worker {
@@ -201,7 +201,7 @@ impl Worker {
             let Ok(json) = serde_json::to_string(&state) else { continue };
             sent = Instant::now();
             last = Some(state);
-            if self.proxy.send_event(UserEvent::Gamepads(json)).is_err() {
+            if self.proxy.send_event(AppEvent::Gamepads(json)).is_err() {
                 break; // event loop gone
             }
         }

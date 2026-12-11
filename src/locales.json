@@ -28,7 +28,6 @@
     "close": "Zavrieť",
     "site_info": "Zobraziť informácie o stránke",
     "logged_in": "Prihlásený na tomto webe (správa prihlásení)",
-
     "unlock": "Odomknúť",
     "unlocking": "Odomykám…",
     "lock": "Zamknúť teraz",
@@ -61,7 +60,6 @@
     "active_session": "Aktívna relácia",
     "cookies_only": "Len cookies",
     "revoke": "Odhlásiť a vymazať",
-
     "settings": "Nastavenia",
     "appearance": "Vzhľad",
     "search": "Vyhľadávanie",
@@ -89,13 +87,11 @@
     "download": "Stiahnuť",
     "update_available": "Je dostupná nová verzia CrowBrowser {0}",
     "update_downloading": "Sťahuje sa CrowBrowser {0}…",
-
     "download_prompt": "Stiahnuť „{0}“ z {1}?",
     "download_more": "(+{0} ďalšie)",
     "allow": "Uložiť",
     "deny": "Zrušiť",
     "dangerous_file_warning": "Spustiteľný súbor",
-
     "saved": "Uložené",
     "confirm_sure": "Naozaj?",
     "today": "Dnes",
@@ -306,7 +302,6 @@
     "gpd_spoofed": "ID pre weby",
     "gpd_mapping": "Mapovanie",
     "gpd_counts": "Tlačidlá / osi",
-
     "cl_lead": "Zmeny v jednotlivých verziách. Táto stránka je súčasťou CrowBrowser a funguje bez pripojenia.",
     "cl_perf": "🚀 Výkon a pamäť",
     "cl_perf_1": "**Zatvorené a uspané karty sa uvoľnia úplne**: webview sa odpojí a zruší (na Linuxe aj z `gtk::Layout`), takže zanikne aj jeho webový proces.",
@@ -440,7 +435,6 @@
     "cl12_new_2": "**Predvolený prehliadač**: CrowBrowser sa dá nastaviť ako predvolený prehliadač na macOS aj Linuxe.",
     "cl12_new_3": "**Inštalátory pre Apple Silicon, Intel aj univerzálny** (`arm64`, `x86_64`, `universal`); aktualizácia si vyberie ten správny.",
     "cl12_new_4": "**Plynulejšie presúvanie okna** (bez varovania „Window move completed without beginning“) a jednotný názov **CrowBrowser** v celom rozhraní.",
-
     "general": "Všeobecné",
     "default_browser": "Predvolený prehliadač",
     "default_browser_yes": "CrowBrowser je tvoj predvolený prehliadač",
@@ -449,7 +443,17 @@
     "set_default": "Nastaviť ako predvolený",
     "default_browser_set": "CrowBrowser je teraz tvoj predvolený prehliadač",
     "default_browser_confirm": "Potvrď zmenu v systémovom dialógu",
-    "default_browser_failed": "Predvolený prehliadač sa nepodarilo nastaviť"
+    "default_browser_failed": "Predvolený prehliadač sa nepodarilo nastaviť",
+    "cl03_date": "11. decembra 2026",
+    "cl03_security": "🔒 Bezpečnosť a izolácia",
+    "cl03_arch": "🧱 Architektúra a pamäť",
+    "cl03_sec_1": "**Izolovaný proces trezoru** (`--vault-helper`): kľúč a otvorené dáta trezoru žijú v oddelenom procese s vypnutými core dumpmi a bez WebKitu. Pri zamknutí proces vôbec nebeží (0 B RAM) a heslá sa ihneď mažú cez `zeroize`.",
+    "cl03_sec_2": "**Izolovaná schéma** `crow://` **pre interné UI**: lišta, panel a popovery bežia v oddelenom kontexte s prísnym navigačným filtrom a CSP (`frame-ancestors 'none'`). Webové stránky k schéme nemajú prístup.",
+    "cl03_sec_3": "**Typovaný IPC protokol s overením pôvodu** (`window.crowBridge`): každý UI pohľad môže vyvolať len svoje povolené príkazy.",
+    "cl03_sec_4": "**Navigačná ochrana tabov**: blokovanie nebezpečných pseudo-protokolov a striktná izolácia `file://`.",
+    "cl03_arch_1": "**Rozbitie jadra na tenký router +** `StateManager`: prehľadné oddelenie stavu, sťahovania, certifikátov, gamepadu, adblocku a aktualizácií.",
+    "cl03_arch_2": "**Jednotný** `WebViewBackend` **pre macOS a Linux**: spoločné rozhranie pre `WKWebView` aj `WebKitGTK` bez platformových vetvení v jadre a bez HTML prepisovacích hackov.",
+    "cl03_arch_3": "**Zdieľaný** `WKProcessPool` **na macOS**: menej `WebContent` procesov a nižšia spotreba RAM na zariadeniach so 4 GB pamäte."
   },
   "cs": {
     "back": "Zpět",
@@ -480,7 +484,6 @@
     "close": "Zavřít",
     "site_info": "Zobrazit informace o stránce",
     "logged_in": "Přihlášen na tomto webu (správa přihlášení)",
-
     "unlock": "Odemknout",
     "unlocking": "Odemykám…",
     "lock": "Zamknout teď",
@@ -513,7 +516,6 @@
     "active_session": "Aktivní relace",
     "cookies_only": "Jen cookies",
     "revoke": "Odhlásit a smazat",
-
     "settings": "Nastavení",
     "appearance": "Vzhled",
     "search": "Vyhledávání",
@@ -541,13 +543,11 @@
     "download": "Stáhnout",
     "update_available": "Je dostupná nová verze CrowBrowser {0}",
     "update_downloading": "Stahuje se CrowBrowser {0}…",
-
     "download_prompt": "Stáhnout „{0}“ z {1}?",
     "download_more": "(+{0} další)",
     "allow": "Uložit",
     "deny": "Zrušit",
     "dangerous_file_warning": "Spustitelný soubor",
-
     "saved": "Uloženo",
     "confirm_sure": "Opravdu?",
     "today": "Dnes",
@@ -758,7 +758,6 @@
     "gpd_spoofed": "ID pro weby",
     "gpd_mapping": "Mapování",
     "gpd_counts": "Tlačítka / osy",
-
     "cl_lead": "Změny v jednotlivých verzích. Tato stránka je součástí CrowBrowser a funguje bez připojení.",
     "cl_perf": "🚀 Výkon a paměť",
     "cl_perf_1": "**Zavřené a uspané karty se uvolní úplně**: webview se odpojí a zruší (na Linuxu i z `gtk::Layout`), takže zanikne i jeho webový proces.",
@@ -892,7 +891,6 @@
     "cl12_new_2": "**Výchozí prohlížeč**: CrowBrowser lze nastavit jako výchozí prohlížeč na macOS i Linuxu.",
     "cl12_new_3": "**Instalátory pro Apple Silicon, Intel i univerzální** (`arm64`, `x86_64`, `universal`); aktualizace si vybere ten správný.",
     "cl12_new_4": "**Plynulejší přesouvání okna** (bez varování „Window move completed without beginning“) a jednotný název **CrowBrowser** v celém rozhraní.",
-
     "general": "Obecné",
     "default_browser": "Výchozí prohlížeč",
     "default_browser_yes": "CrowBrowser je váš výchozí prohlížeč",
@@ -901,7 +899,17 @@
     "set_default": "Nastavit jako výchozí",
     "default_browser_set": "CrowBrowser je nyní váš výchozí prohlížeč",
     "default_browser_confirm": "Potvrďte změnu v systémovém dialogu",
-    "default_browser_failed": "Výchozí prohlížeč se nepodařilo nastavit"
+    "default_browser_failed": "Výchozí prohlížeč se nepodařilo nastavit",
+    "cl03_date": "11. prosince 2026",
+    "cl03_security": "🔒 Bezpečnost a izolace",
+    "cl03_arch": "🧱 Architektura a paměť",
+    "cl03_sec_1": "**Izolovaný proces trezoru** (`--vault-helper`): klíč a otevřená data trezoru žijí v odděleném procesu s vypnutými core dumpy a bez WebKitu. Při zamknutí proces vůbec neběží (0 B RAM) a hesla se ihned mažou přes `zeroize`.",
+    "cl03_sec_2": "**Izolované schéma** `crow://` **pro interní UI**: lišta, panel a popovery běží v odděleném kontextu s přísným navigačním filtrem a CSP (`frame-ancestors 'none'`). Webové stránky ke schématu nemají přístup.",
+    "cl03_sec_3": "**Typovaný IPC protokol s ověřením původu** (`window.crowBridge`): každý UI pohled může vyvolat jen své povolené příkazy.",
+    "cl03_sec_4": "**Navigační ochrana karet**: blokování nebezpečných pseudo-protokolů a striktní izolace `file://`.",
+    "cl03_arch_1": "**Rozdělení jádra na tenký router +** `StateManager`: čisté oddělení stavu, stahování, certifikátů, gamepadu, adblocku a aktualizací.",
+    "cl03_arch_2": "**Jednotný** `WebViewBackend` **pro macOS a Linux**: společné rozhraní pro `WKWebView` i `WebKitGTK` bez platformových větví v jádru a bez HTML přepisovacích hacků.",
+    "cl03_arch_3": "**Sdílený** `WKProcessPool` **na macOS**: méně `WebContent` procesů a nižší spotřeba RAM na zařízeních se 4 GB paměti."
   },
   "en": {
     "back": "Back",
@@ -932,7 +940,6 @@
     "close": "Close",
     "site_info": "Show site information",
     "logged_in": "Signed in on this site (manage logins)",
-
     "unlock": "Unlock",
     "unlocking": "Unlocking…",
     "lock": "Lock now",
@@ -965,7 +972,6 @@
     "active_session": "Active session",
     "cookies_only": "Cookies only",
     "revoke": "Sign out and delete",
-
     "settings": "Settings",
     "appearance": "Appearance",
     "search": "Search",
@@ -993,13 +999,11 @@
     "download": "Download",
     "update_available": "A new version of CrowBrowser is available: {0}",
     "update_downloading": "Downloading CrowBrowser {0}…",
-
     "download_prompt": "Download “{0}” from {1}?",
     "download_more": "(+{0} more)",
     "allow": "Save",
     "deny": "Cancel",
     "dangerous_file_warning": "Executable file",
-
     "saved": "Saved",
     "confirm_sure": "Are you sure?",
     "today": "Today",
@@ -1210,7 +1214,6 @@
     "gpd_spoofed": "ID for sites",
     "gpd_mapping": "Mapping",
     "gpd_counts": "Buttons / axes",
-
     "cl_lead": "Changes by version. This page is part of CrowBrowser and works offline.",
     "cl_perf": "🚀 Performance and memory",
     "cl_perf_1": "**Closed and sleeping tabs are released completely**: the webview is detached and destroyed (on Linux also from `gtk::Layout`), so its web process ends too.",
@@ -1344,7 +1347,6 @@
     "cl12_new_2": "**Default browser**: CrowBrowser can be set as the default browser on macOS and Linux.",
     "cl12_new_3": "**Installers for Apple Silicon, Intel and universal** (`arm64`, `x86_64`, `universal`); updates pick the right one.",
     "cl12_new_4": "**Smoother window dragging** (no more “Window move completed without beginning” warning) and the **CrowBrowser** name across the whole UI.",
-
     "general": "General",
     "default_browser": "Default browser",
     "default_browser_yes": "CrowBrowser is your default browser",
@@ -1353,7 +1355,17 @@
     "set_default": "Set as default",
     "default_browser_set": "CrowBrowser is now your default browser",
     "default_browser_confirm": "Confirm the change in the system dialog",
-    "default_browser_failed": "Could not set the default browser"
+    "default_browser_failed": "Could not set the default browser",
+    "cl03_date": "December 11, 2026",
+    "cl03_security": "🔒 Security & Isolation",
+    "cl03_arch": "🧱 Architecture & Memory",
+    "cl03_sec_1": "**Isolated vault process** (`--vault-helper`): the vault key and decrypted data live in a dedicated process with core dumps disabled and no WebKit loaded. When locked, the helper does not run at all (0 B RAM) and secrets are wiped immediately via `zeroize`.",
+    "cl03_sec_2": "**Isolated** `crow://` **scheme for internal UI**: toolbar, panel and popovers run in a separate context with strict navigation filtering and CSP (`frame-ancestors 'none'`). Web pages cannot access it.",
+    "cl03_sec_3": "**Typed IPC protocol with origin checks** (`window.crowBridge`): every UI surface can only invoke commands authorized for its origin.",
+    "cl03_sec_4": "**Tab navigation guard**: blocks dangerous pseudo-protocols and enforces strict `file://` isolation.",
+    "cl03_arch_1": "**Thin router +** `StateManager`: clean separation of state, downloads, certificates, gamepad, adblock and updates.",
+    "cl03_arch_2": "**Unified** `WebViewBackend` **for macOS & Linux**: shared trait for `WKWebView` and `WebKitGTK` with zero OS branches in the router and no HTML rewrite hacks.",
+    "cl03_arch_3": "**Shared** `WKProcessPool` **on macOS**: fewer `WebContent` processes and lower RAM usage on 4 GB machines."
   },
   "de": {
     "back": "Zurück",
@@ -1384,7 +1396,6 @@
     "close": "Schließen",
     "site_info": "Seiteninformationen anzeigen",
     "logged_in": "Auf dieser Website angemeldet (Anmeldungen verwalten)",
-
     "unlock": "Entsperren",
     "unlocking": "Entsperre…",
     "lock": "Jetzt sperren",
@@ -1417,7 +1428,6 @@
     "active_session": "Aktive Sitzung",
     "cookies_only": "Nur Cookies",
     "revoke": "Abmelden und löschen",
-
     "settings": "Einstellungen",
     "appearance": "Darstellung",
     "search": "Suche",
@@ -1445,13 +1455,11 @@
     "download": "Herunterladen",
     "update_available": "Eine neue Version von CrowBrowser ist verfügbar: {0}",
     "update_downloading": "CrowBrowser {0} wird heruntergeladen…",
-
     "download_prompt": "„{0}“ von {1} herunterladen?",
     "download_more": "(+{0} weitere)",
     "allow": "Speichern",
     "deny": "Abbrechen",
     "dangerous_file_warning": "Ausführbare Datei",
-
     "saved": "Gespeichert",
     "confirm_sure": "Wirklich?",
     "today": "Heute",
@@ -1662,7 +1670,6 @@
     "gpd_spoofed": "ID für Websites",
     "gpd_mapping": "Belegung",
     "gpd_counts": "Tasten / Achsen",
-
     "cl_lead": "Änderungen nach Version. Diese Seite ist Teil von CrowBrowser und funktioniert ohne Verbindung.",
     "cl_perf": "🚀 Leistung und Speicher",
     "cl_perf_1": "**Geschlossene und schlafende Tabs werden vollständig freigegeben**: Die Webview wird gelöst und zerstört (unter Linux auch aus `gtk::Layout`), sodass auch ihr Webprozess endet.",
@@ -1796,7 +1803,6 @@
     "cl12_new_2": "**Standardbrowser**: CrowBrowser lässt sich unter macOS und Linux als Standardbrowser festlegen.",
     "cl12_new_3": "**Installer für Apple Silicon, Intel und universal** (`arm64`, `x86_64`, `universal`); Updates wählen den passenden.",
     "cl12_new_4": "**Flüssigeres Verschieben des Fensters** (ohne die Warnung „Window move completed without beginning“) und der Name **CrowBrowser** in der gesamten Oberfläche.",
-
     "general": "Allgemein",
     "default_browser": "Standardbrowser",
     "default_browser_yes": "CrowBrowser ist dein Standardbrowser",
@@ -1805,6 +1811,16 @@
     "set_default": "Als Standard festlegen",
     "default_browser_set": "CrowBrowser ist jetzt dein Standardbrowser",
     "default_browser_confirm": "Bestätige die Änderung im Systemdialog",
-    "default_browser_failed": "Der Standardbrowser konnte nicht festgelegt werden"
+    "default_browser_failed": "Der Standardbrowser konnte nicht festgelegt werden",
+    "cl03_date": "11. Dezember 2026",
+    "cl03_security": "🔒 Sicherheit & Isolation",
+    "cl03_arch": "🧱 Architektur & Speicher",
+    "cl03_sec_1": "**Isolierter Tresor-Prozess** (`--vault-helper`): Schlüssel und entschlüsselte Daten leben in einem eigenen Prozess ohne WebKit und ohne Core-Dumps. Im gesperrten Zustand läuft der Prozess gar nicht (0 B RAM) und Passwörter werden sofort per `zeroize` gelöscht.",
+    "cl03_sec_2": "**Isoliertes** `crow://`**-Schema für internes UI**: Symbolleiste, Panel und Popovers laufen getrennt mit striktem Navigationsfilter und CSP (`frame-ancestors 'none'`). Websites haben keinen Zugriff.",
+    "cl03_sec_3": "**Typisiertes IPC-Protokoll mit Herkunftsprüfung** (`window.crowBridge`): jede UI-Ansicht darf nur ihre erlaubten Befehle auslösen.",
+    "cl03_sec_4": "**Tab-Navigationsschutz**: blockiert gefährliche Pseudoprotokolle und erzwingt strikte `file://`-Isolation.",
+    "cl03_arch_1": "**Schlanker Router +** `StateManager`: klare Trennung von Zustand, Downloads, Zertifikaten, Gamepad, Adblock und Updates.",
+    "cl03_arch_2": "**Einheitliches** `WebViewBackend` **für macOS & Linux**: gemeinsamer Trait für `WKWebView` und `WebKitGTK` ohne Plattform-Verzweigungen im Kern und ohne HTML-Umschreib-Hacks.",
+    "cl03_arch_3": "**Gemeinsamer** `WKProcessPool` **unter macOS**: weniger `WebContent`-Prozesse und geringerer RAM-Verbrauch auf 4-GB-Geräten."
   }
 }

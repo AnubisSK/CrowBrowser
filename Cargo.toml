@@ -1,6 +1,6 @@
 [package]
 name = "crow-browser"
-version = "0.1.4"
+version = "0.3.0"
 edition = "2024"
 description = "CrowBrowser – lightweight, private WebKit browser for macOS and Linux"
 
@@ -35,7 +35,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-web-kit = { version = "0.3", default-features = false, features = [
     "std", "block2", "WKWebView", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore",
     "WKWebViewConfiguration", "WKUserContentController", "WKContentRuleList", "WKContentRuleListStore",
-    "WKContentWorld", "WKFrameInfo", "WKUserScript", "WKPreferences",
+    "WKContentWorld", "WKFrameInfo", "WKUserScript", "WKPreferences", "WKProcessPool",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
