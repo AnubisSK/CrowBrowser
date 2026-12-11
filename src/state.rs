@@ -1,8 +1,9 @@
 //! Encapsulated application state (`StateManager`, `SessionState`, `Tab`) and domain helpers.
 //!
 //! `StateManager` is the single owner of `Settings`, unlocked session state, cookie/site
-//! classification, and UI snapshot builders. `app.rs` acts strictly as a thin router/dispatcher
-//! coordinating `StateManager`, `WebViewBackend`, and background workers.
+//! classification, and UI snapshot builders. It NEVER holds decrypted `VaultData`, master keys,
+//! or persistent `CookieRec`s in RAM — all secret storage lives inside the isolated
+//! `--vault-helper` subprocess accessed via origin-checked `VaultPermit` + `VaultClient`.
 
 use crate::{
     adblock,
@@ -13,14 +14,14 @@ use crate::{
     pages::{
         self, MAX_BLOCKED_HOSTS, SHIELDS_URL, ShieldStats, internal_address, internal_page,
     },
-    protocol::{ClearTarget, Container, SaveFollowUp, TabId, ViewId},
+    protocol::{ClearTarget, Container, SaveFollowUp, SecretString, TabId, UiOrigin, ViewId},
     settings::{self, ENGINES, Settings},
     update,
-    vault::{self, Bookmark, CookieRec, Download, HistoryEntry, MAX_HISTORY, Vault, VaultData},
+    vault::{CookieRec, UnlockPayload, VaultAccess, VaultClient, VaultPermit},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     time::Instant,
 };
 use tao::window::Theme;
@@ -33,9 +34,8 @@ pub const ASK_H: f64 = 36.0;
 pub const UPD_H: f64 = 36.0;
 
 pub const MAX_ALLOW: usize = 1000;
-/// Reopen-closed-tab memory and download list are bounded (oldest entries go first).
+/// Reopen-closed-tab memory is bounded (oldest entries go first).
 pub const MAX_CLOSED_TABS: usize = 50;
-pub const MAX_DOWNLOADS: usize = 500;
 /// Shield estimates per blocked load (typical ad/tracker response size and request latency).
 pub const BLOCK_BYTES: u64 = 50 * 1024;
 pub const BLOCK_MS: u64 = 50;
@@ -120,8 +120,17 @@ impl Tab {
 }
 
 pub struct SessionState {
-    vault: Vault,
-    data: VaultData,
+    /// Isolated `--vault-helper` subprocess client (holds the master key and full `VaultData`).
+    vault: Option<VaultClient>,
+    /// Lightweight UI cache so toolbar rendering stays synchronous without IPC per frame:
+    bookmarked_urls: HashSet<String>,
+    /// Registrable domains with a login-like cookie (zero cookie names or values).
+    login_sites: HashSet<String>,
+    active_downloads: usize,
+    blocked_total: u64,
+    /// One-shot session URLs from unlock, consumed & zeroized as soon as `restored()` runs.
+    startup_session: Vec<String>,
+    startup_active: usize,
     pub toolbar: ViewId,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -161,6 +170,19 @@ pub struct SessionState {
     pub update_busy: bool,
     /// Last known default-browser status (None = not checked yet).
     pub default_browser: Option<default_browser::Status>,
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.closed.iter_mut().for_each(Zeroize::zeroize);
+        self.startup_session.iter_mut().for_each(Zeroize::zeroize);
+        for mut u in self.bookmarked_urls.drain() {
+            u.zeroize();
+        }
+        for mut d in self.login_sites.drain() {
+            d.zeroize();
+        }
+    }
 }
 
 impl SessionState {
@@ -227,26 +249,18 @@ impl SessionState {
         }
     }
 
-    fn snapshot(&mut self) {
-        self.data.session.clear();
-        self.data.active = 0;
+    fn session_snapshot(&self) -> (Vec<String>, usize) {
+        let mut urls = Vec::new();
+        let mut active = 0;
         for (i, t) in self.tabs.iter().enumerate() {
             if t.url.starts_with("http") && t.container == Container::Default {
                 if i == self.active {
-                    self.data.active = self.data.session.len();
+                    active = urls.len();
                 }
-                self.data.session.push(t.url.clone());
+                urls.push(t.url.clone());
             }
         }
-    }
-
-    fn save_now(&mut self, cfg: &Settings) {
-        self.snapshot();
-        self.data.settings = Some(cfg.clone());
-        if let Err(e) = self.vault.save(&self.data) {
-            eprintln!("vault save failed: {e}");
-        }
-        self.dirty = false;
+        (urls, active)
     }
 }
 
@@ -293,36 +307,63 @@ impl StateManager {
         adblock::blocks_host(&self.cfg, &host_of(url))
     }
 
+    /// Spawns `--vault-helper` and unlocks the vault (origin-checked: `UiOrigin::Lock` only).
+    pub fn unlock_vault(
+        origin: UiOrigin,
+        password: SecretString,
+    ) -> Result<(VaultClient, UnlockPayload), &'static str> {
+        let permit = VaultPermit::authorize(origin, VaultAccess::Unlock)
+            .ok_or("vault_unreadable")?;
+        VaultClient::spawn_and_unlock(permit, password)
+    }
+
+    /// Spawns `--vault-helper` and creates a brand-new vault (`UiOrigin::Lock` only).
+    pub fn create_vault(
+        origin: UiOrigin,
+        password: SecretString,
+    ) -> Result<(VaultClient, UnlockPayload), &'static str> {
+        let permit = VaultPermit::authorize(origin, VaultAccess::Unlock)
+            .ok_or("vault_save_failed")?;
+        VaultClient::spawn_and_create(permit, password)
+    }
+
+    /// Deletes the vault file on disk (`UiOrigin::Lock` only).
+    pub fn destroy_vault(origin: UiOrigin) {
+        if let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Unlock) {
+            VaultClient::destroy_on_disk(permit);
+        }
+    }
+
     /// Loads decrypted vault settings into `StateManager` before creating the toolbar view.
-    /// Returns whether settings came from legacy `settings.conf` migration (marks vault dirty).
-    pub fn load_vault_settings(&mut self, data: &mut VaultData) -> bool {
-        let legacy = data.settings.is_none();
-        self.cfg = data
-            .settings
-            .take()
-            .or_else(Settings::take_legacy)
-            .unwrap_or_default();
+    pub fn load_vault_settings(&mut self, payload: &UnlockPayload) {
+        self.cfg = payload.settings.clone();
         // The vault is authoritative; the plain copy only serves the next lock screen.
         settings::store_language(&self.cfg.language);
         self.lang.clone_from(&self.cfg.language);
-        legacy
     }
 
-    /// Attaches the unlocked `Vault` + `VaultData` to a fresh `SessionState`.
-    /// Returns a cloned copy of the stored cookies to import into WebKit.
+    /// Attaches the isolated `VaultClient` and lightweight UI metadata to a fresh `SessionState`.
+    /// Returns the transient cookie list to hand straight to WebKit (and drop/zeroize immediately).
     pub fn start_session(
         &mut self,
-        vault: Vault,
-        data: VaultData,
+        client: VaultClient,
+        mut payload: UnlockPayload,
         toolbar: ViewId,
-        legacy: bool,
     ) -> Vec<CookieRec> {
-        let cookies = data.cookies.clone();
+        let cookies = std::mem::take(&mut payload.cookies);
+        let startup_session = std::mem::take(&mut payload.session);
+        let bookmarked_urls: HashSet<String> = payload.bookmarked_urls.drain(..).collect();
+        let login_sites: HashSet<String> = payload.login_sites.drain(..).collect();
         self.sessions += 1;
         self.session = Some(SessionState {
             token: self.sessions,
-            vault,
-            data,
+            vault: Some(client),
+            bookmarked_urls,
+            login_sites,
+            active_downloads: payload.active_downloads,
+            blocked_total: payload.blocked_total,
+            startup_session,
+            startup_active: payload.active,
             toolbar,
             tabs: Vec::new(),
             active: 0,
@@ -330,7 +371,7 @@ impl StateManager {
             panel_section: String::new(),
             find_open: false,
             zoom: self.cfg.zoom,
-            dirty: legacy,
+            dirty: payload.legacy_migrated,
             saving: false,
             queued: None,
             cookie_epoch: 0,
@@ -356,173 +397,204 @@ impl StateManager {
         cookies
     }
 
-    /// Takes the active session for teardown and resets `cfg` so nothing leaks while locked.
+    /// Terminates the vault helper cleanly, resets `cfg`, and returns the taken session for view teardown.
     pub fn lock_session(&mut self) -> Option<SessionState> {
-        // Don't reveal the chosen theme (or anything else) while locked.
-        self.cfg = Settings::default();
-        self.session.take()
+        let cfg = std::mem::take(&mut self.cfg);
+        let mut s = self.session.take()?;
+        let (urls, active) = s.session_snapshot();
+        if let (Some(vault), Some(permit)) = (
+            s.vault.take(),
+            VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session),
+        ) {
+            vault.lock_and_exit(permit, &cfg, urls, active, None, s.cookies_ok, s.blocked_total);
+        }
+        Some(s)
     }
 
-    /// Computes initial URLs and active tab index after cookie restore completes.
-    pub fn startup_tabs(&self) -> Option<(Vec<String>, usize)> {
-        let s = self.session.as_ref()?;
-        let restore = self.cfg.startup == "last" && !s.data.session.is_empty();
+    /// Consumes initial session URLs and active tab index after cookie restore completes.
+    pub fn take_startup_tabs(&mut self) -> Option<(Vec<String>, usize)> {
+        let s = self.session.as_mut()?;
+        let saved = std::mem::take(&mut s.startup_session);
+        let restore = self.cfg.startup == "last" && !saved.is_empty();
         let urls = if restore {
-            s.data.session.to_vec()
+            saved
         } else {
+            let mut old = saved;
+            old.iter_mut().for_each(Zeroize::zeroize);
             vec![self.cfg.homepage.clone()]
         };
         let active = if restore {
-            s.data.active.min(urls.len().saturating_sub(1))
+            s.startup_active.min(urls.len().saturating_sub(1))
         } else {
             0
         };
         Some((urls, active))
     }
 
+    /// Synchronous vault save without replacing stored cookies (used before `ready` or on OS shutdown).
     pub fn save_now(&mut self) {
-        if let Some(s) = self.session.as_mut() {
-            s.save_now(&self.cfg);
+        let Some(s) = self.session.as_mut() else { return };
+        let Some(permit) = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session) else {
+            return;
+        };
+        let (urls, active) = s.session_snapshot();
+        if let Some(vault) = s.vault.as_mut()
+            && let Some(sites) = vault.save_state(
+                permit,
+                &self.cfg,
+                urls,
+                active,
+                None,
+                s.cookies_ok,
+                s.blocked_total,
+            )
+        {
+            s.login_sites = sites.into_iter().collect();
+            s.dirty = false;
         }
     }
 
-    /// Stores freshly exported cookies (preserving unimported cookies if restore timed out)
-    /// and saves the vault atomically.
+    /// Sends freshly exported cookies to the helper for atomic persistence, refreshes `login_sites`,
+    /// and immediately drops/zeroizes the transient `cookies` vector.
     pub fn commit_saved_cookies(&mut self, cookies: Vec<CookieRec>) {
         let Some(s) = self.session.as_mut() else { return };
-        if s.cookies_ok {
-            s.data.cookies = cookies;
-        } else {
-            // Import was never confirmed: keep vault cookies WebKit may not have received yet.
-            let mut cookies = cookies;
-            let missing: Vec<CookieRec> = s
-                .data
-                .cookies
-                .drain(..)
-                .filter(|o| {
-                    !cookies
-                        .iter()
-                        .any(|c| c.name == o.name && c.domain == o.domain && c.path == o.path)
-                })
-                .collect();
-            cookies.extend(missing);
-            s.data.cookies = cookies;
+        let Some(permit) = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session) else {
+            return;
+        };
+        let (urls, active) = s.session_snapshot();
+        if let Some(vault) = s.vault.as_mut()
+            && let Some(sites) = vault.save_state(
+                permit,
+                &self.cfg,
+                urls,
+                active,
+                Some(cookies),
+                s.cookies_ok,
+                s.blocked_total,
+            )
+        {
+            s.login_sites = sites.into_iter().collect();
+            s.dirty = false;
         }
-        s.save_now(&self.cfg);
     }
 
     pub fn record_history(&mut self, url: String, title: String) {
         let Some(s) = self.session.as_mut() else { return };
-        let h = &mut s.data.history;
-        if h.last().is_none_or(|e| e.url != url) {
-            h.push(HistoryEntry {
-                url,
-                title,
-                time: vault::now_ms(),
-            });
-            if h.len() > MAX_HISTORY {
-                h.drain(..h.len() - MAX_HISTORY);
-            }
+        let Some(permit) = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session) else {
+            return;
+        };
+        if let Some(vault) = s.vault.as_mut() {
+            vault.record_history(permit, url, title);
+            s.dirty = true;
         }
-        s.dirty = true;
     }
 
     pub fn update_last_history_title(&mut self, url: &str, title: &str) {
         let Some(s) = self.session.as_mut() else { return };
-        if let Some(e) = s.data.history.last_mut().filter(|e| e.url == url) {
-            e.title = title.to_string();
+        let Some(permit) = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session) else {
+            return;
+        };
+        if let Some(vault) = s.vault.as_mut() {
+            vault.update_last_history_title(permit, url.to_string(), title.to_string());
         }
     }
 
     /// Adds or removes a bookmark for `(url, title)`. Returns `true` if added, `false` if removed.
-    pub fn toggle_bookmark(&mut self, url: String, title: String) -> bool {
+    pub fn toggle_bookmark(&mut self, origin: UiOrigin, url: String, title: String) -> bool {
         let Some(s) = self.session.as_mut() else { return false };
-        let bms = &mut s.data.bookmarks;
-        let added = if let Some(i) = bms.iter().position(|b| b.url == url) {
-            bms.remove(i);
-            false
-        } else {
-            bms.push(Bookmark { url, title });
-            true
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Session) else {
+            return false;
         };
+        let Some(vault) = s.vault.as_mut() else { return false };
+        let Some(added) = vault.toggle_bookmark(permit, url.clone(), title) else {
+            return false;
+        };
+        if added {
+            s.bookmarked_urls.insert(url);
+        } else {
+            s.bookmarked_urls.remove(&url);
+        }
         s.dirty = true;
         added
     }
 
-    pub fn delete_bookmark(&mut self, url: &str) {
+    pub fn delete_bookmark(&mut self, origin: UiOrigin, url: &str) {
         let Some(s) = self.session.as_mut() else { return };
-        s.data.bookmarks.retain(|b| b.url != url);
-        s.dirty = true;
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Session) else {
+            return;
+        };
+        if let Some(vault) = s.vault.as_mut() {
+            vault.delete_bookmark(permit, url.to_string());
+            s.bookmarked_urls.remove(url);
+            s.dirty = true;
+        }
     }
 
-    pub fn delete_history_item(&mut self, time: u64) {
+    pub fn delete_history_item(&mut self, origin: UiOrigin, time: u64) {
         let Some(s) = self.session.as_mut() else { return };
-        s.data.history.retain(|e| e.time != time);
-        s.dirty = true;
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Session) else {
+            return;
+        };
+        if let Some(vault) = s.vault.as_mut() {
+            vault.delete_history_item(permit, time);
+            s.dirty = true;
+        }
     }
 
     pub fn record_download(&mut self, url: String, path: String) {
         let Some(s) = self.session.as_mut() else { return };
-        s.data.downloads.push(Download {
-            url,
-            path,
-            state: "active".into(),
-            time: vault::now_ms(),
-        });
-        // Oldest finished entries go first; running downloads are still looked up by URL.
-        while s.data.downloads.len() > MAX_DOWNLOADS {
-            let Some(i) = s.data.downloads.iter().position(|d| d.state != "active") else {
-                break;
-            };
-            s.data.downloads.remove(i);
+        let Some(permit) = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session) else {
+            return;
+        };
+        if let Some(vault) = s.vault.as_mut()
+            && let Some(active) = vault.record_download(permit, url, path)
+        {
+            s.active_downloads = active;
+            s.dirty = true;
         }
-        s.dirty = true;
     }
 
     /// Marks the newest active download matching `url` as done/failed and returns its path.
     pub fn finish_download(&mut self, url: &str, ok: bool) -> Option<String> {
         let s = self.session.as_mut()?;
-        let d = s
-            .data
-            .downloads
-            .iter_mut()
-            .rev()
-            .find(|d| d.url == url && d.state == "active")?;
-        d.state = if ok { "done" } else { "failed" }.into();
-        let path = d.path.clone();
-        s.dirty = true;
-        Some(path)
+        let permit = VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session)?;
+        let (path, active) = s.vault.as_mut()?.finish_download(permit, url.to_string(), ok)?;
+        s.active_downloads = active;
+        if path.is_some() {
+            s.dirty = true;
+        }
+        path
     }
 
-    pub fn has_completed_download(&self, path: &str) -> bool {
-        self.session.as_ref().is_some_and(|s| {
-            s.data
-                .downloads
-                .iter()
-                .any(|d| d.path == path && d.state == "done")
-        })
-    }
-
-    /// Clears requested data from the vault. Returns `true` if WebKit's default store must also be cleared.
-    pub fn clear_data(&mut self, target: ClearTarget) -> bool {
+    pub fn has_completed_download(&mut self, origin: UiOrigin, path: &str) -> bool {
         let Some(s) = self.session.as_mut() else { return false };
-        let clear_store = match target {
-            ClearTarget::History => {
-                s.data.history.clear();
-                false
-            }
-            ClearTarget::Downloads => {
-                s.data.downloads.retain(|d| d.state == "active");
-                false
-            }
-            ClearTarget::Cookies => {
-                s.cookie_epoch += 1;
-                s.data.cookies.clear();
-                true
-            }
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Session) else {
+            return false;
         };
+        s.vault
+            .as_mut()
+            .is_some_and(|v| v.has_completed_download(permit, path.to_string()))
+    }
+
+    /// Clears requested data inside the helper (`UiOrigin::Panel` only).
+    /// Returns `true` if WebKit's default store must also be cleared.
+    pub fn clear_data(&mut self, origin: UiOrigin, target: ClearTarget) -> bool {
+        let Some(s) = self.session.as_mut() else { return false };
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Manage) else {
+            return false;
+        };
+        let Some(vault) = s.vault.as_mut() else { return false };
+        if !vault.clear_data(permit, target) {
+            return false;
+        }
         s.dirty = true;
-        clear_store
+        if target == ClearTarget::Cookies {
+            s.cookie_epoch += 1;
+            s.login_sites.clear();
+            true
+        } else {
+            false
+        }
     }
 
     /// Records adblock hits and returns the active tab's updated blocked count.
@@ -531,7 +603,7 @@ impl StateManager {
         for (id, n) in blocked {
             if let Some(i) = s.tab_idx(id) {
                 s.tabs[i].blocked += n;
-                s.data.blocked_total += u64::from(n);
+                s.blocked_total += u64::from(n);
                 s.stats.blocked += u64::from(n);
                 s.dirty = true;
             }
@@ -637,62 +709,74 @@ impl StateManager {
         Ok(true)
     }
 
-    /// Transactional master-password rotation: persists via `.vault.tmp` + `sync_all` + rename
-    /// before switching the in-memory key.
-    pub fn rotate_password(&mut self, old: &str, new: &str) -> (bool, &'static str) {
+    /// Transactional master-password rotation inside `--vault-helper` (`UiOrigin::Panel` only).
+    pub fn rotate_password(
+        &mut self,
+        origin: UiOrigin,
+        old: SecretString,
+        new: SecretString,
+    ) -> (bool, &'static str) {
         let Some(s) = self.session.as_mut() else {
             return (false, "pw_save_failed");
         };
-        if !s.vault.verify(old) {
-            (false, "pw_wrong_current")
-        } else if new.chars().count() < 8 {
-            (false, "new_pw_too_short")
-        } else {
-            s.snapshot();
-            s.data.settings = Some(self.cfg.clone());
-            match s.vault.rotate_key(new, &s.data) {
-                Ok(()) => {
-                    s.dirty = false;
-                    (true, "pw_changed")
-                }
-                Err(e) => {
-                    eprintln!("password change: vault save failed: {e}");
-                    (false, "pw_save_failed")
-                }
-            }
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Manage) else {
+            return (false, "pw_save_failed");
+        };
+        let (urls, active) = s.session_snapshot();
+        let Some(vault) = s.vault.as_mut() else {
+            return (false, "pw_save_failed");
+        };
+        let res = vault.rotate_key(permit, old, new, &self.cfg, urls, active, s.blocked_total);
+        if res.0 {
+            s.dirty = false;
         }
+        res
     }
 
-    /// Removes `site`'s cookies from the vault first (atomic save), returning the partitioned
-    /// cookies that the caller must delete from WebKit's live store.
-    pub fn revoke_site_cookies(&mut self, cookies: Vec<CookieRec>, site: &str) -> Vec<CookieRec> {
+    /// Removes `site`'s cookies inside `--vault-helper` first (atomic save), returning the
+    /// partitioned cookies that the caller must delete from WebKit's live store.
+    pub fn revoke_site_cookies(
+        &mut self,
+        origin: UiOrigin,
+        cookies: Vec<CookieRec>,
+        site: &str,
+    ) -> Vec<CookieRec> {
         let Some(s) = self.session.as_mut() else {
             return Vec::new();
         };
+        let Some(permit) = VaultPermit::authorize(origin, VaultAccess::Manage) else {
+            return Vec::new();
+        };
         s.cookie_epoch += 1;
-        let (gone, keep): (Vec<_>, Vec<_>) = cookies
-            .into_iter()
-            .partition(|c| site_of(&c.domain) == site);
-        // Vault first (atomic .vault.tmp -> rename in `save_now`), then WebKit's live store.
-        if s.cookies_ok {
-            s.data.cookies = keep;
-        } else {
-            s.data.cookies.retain(|c| site_of(&c.domain) != site);
-        }
-        s.save_now(&self.cfg);
+        let (urls, active) = s.session_snapshot();
+        let Some(vault) = s.vault.as_mut() else {
+            return Vec::new();
+        };
+        let Some((gone, login_sites)) = vault.revoke_site_cookies(
+            permit,
+            site.to_string(),
+            cookies,
+            s.cookies_ok,
+            &self.cfg,
+            urls,
+            active,
+            s.blocked_total,
+        ) else {
+            return Vec::new();
+        };
+        s.login_sites = login_sites.into_iter().collect();
+        s.dirty = false;
         gone
     }
 
     /// Sanitized logins-panel list: one entry per site with cookies (no cookie names/values leave Rust).
-    pub fn vault_sessions_json(&self, cookies: &[CookieRec]) -> Value {
-        let Some(s) = self.session.as_ref() else {
+    pub fn vault_sessions_json(&mut self, cookies: &[CookieRec]) -> Value {
+        let Some(s) = self.session.as_mut() else {
             return Value::Array(Vec::new());
         };
-        let mut last: HashMap<String, u64> = HashMap::new();
-        for e in &s.data.history {
-            let t = last.entry(site_of(&host_of(&e.url))).or_default();
-            *t = (*t).max(e.time);
-        }
+        let last = VaultPermit::authorize(UiOrigin::Panel, VaultAccess::Session)
+            .and_then(|permit| s.vault.as_mut().map(|v| v.history_site_times(permit)))
+            .unwrap_or_default();
         let mut sites: Vec<(String, bool, usize)> = Vec::new();
         for c in cookies {
             let site = site_of(&c.domain);
@@ -733,15 +817,19 @@ impl StateManager {
         s.stats = ShieldStats::default();
         s.closed.iter_mut().for_each(Zeroize::zeroize);
         s.closed.clear();
-        s.data.session.iter_mut().for_each(Zeroize::zeroize);
-        s.data.session.clear();
-        s.data.active = 0;
-        // Both drop their entries, which zeroize themselves (`vault.rs`).
-        s.data.cookies.clear();
-        s.data.downloads.clear();
+        for mut d in s.login_sites.drain() {
+            d.zeroize();
+        }
+        s.active_downloads = 0;
         // An export started before the wipe can never write its cookies back.
         s.cookie_epoch += 1;
         s.dirty = true;
+        if let (Some(vault), Some(permit)) = (
+            s.vault.as_mut(),
+            VaultPermit::authorize(UiOrigin::SystemMenu, VaultAccess::Session),
+        ) {
+            vault.panic_wipe(permit, &self.cfg, s.blocked_total);
+        }
     }
 
     /// Toolbar state payload for `render(state)`.
@@ -750,6 +838,7 @@ impl StateManager {
         let cur = s.cur();
         let url = cur.map_or("", |t| t.url.as_str());
         let host = host_of(url);
+        let site = if host.is_empty() { String::new() } else { site_of(&host) };
         let tabs: Vec<_> = s
             .tabs
             .iter()
@@ -770,12 +859,12 @@ impl StateManager {
             "url": url,
             "loading": cur.is_some_and(|t| t.loading),
             "tls": cur.map_or("", |t| t.tls),
-            "login": logged_in(&s.data.cookies, &host),
+            "login": !site.is_empty() && s.login_sites.contains(&site),
             "blocked": cur.map_or(0, |t| t.blocked),
             "gamepad": cur.is_some_and(|t| t.gamepad),
             "video": supports_pip && cur.is_some_and(|t| t.video),
-            "bookmarked": s.data.bookmarks.iter().any(|b| b.url == url),
-            "downloads": s.data.downloads.iter().filter(|d| d.state == "active").count(),
+            "bookmarked": s.bookmarked_urls.contains(url),
+            "downloads": s.active_downloads,
             "panel": if s.panel.is_some() { s.panel_section.as_str() } else { "" },
             "adblock": self.cfg.adblock,
             "host": if url.starts_with("http") { host.clone() } else { String::new() },
@@ -797,7 +886,7 @@ impl StateManager {
             String::new()
         };
         let tab = u64::from(s.cur().map_or(0, |t| t.blocked));
-        let total = s.data.blocked_total;
+        let total = s.blocked_total;
         Some(json!({
             "host": host,
             "is_enabled": self.cfg.adblock,
@@ -817,20 +906,21 @@ impl StateManager {
         }))
     }
 
-    /// Panel data payload for `panel.html` (`setData(...)`).
-    pub fn panel_data_json(&self, section: &str) -> Option<String> {
-        let s = self.session.as_ref()?;
-        let history: Vec<&HistoryEntry> = s.data.history.iter().rev().take(3000).collect();
-        let downloads: Vec<&Download> = s.data.downloads.iter().rev().collect();
+    /// On-demand panel data payload for `panel.html` (`setData(...)`), fetched from `--vault-helper`
+    /// and immediately zeroized when `PanelSnapshot` drops.
+    pub fn panel_data_json(&mut self, origin: UiOrigin, section: &str) -> Option<String> {
+        let s = self.session.as_mut()?;
+        let permit = VaultPermit::authorize(origin, VaultAccess::Session)?;
+        let snap = s.vault.as_mut()?.panel_data(permit)?;
         let engines: Vec<[&str; 2]> = ENGINES.iter().map(|e| [e.0, e.1]).collect();
         Some(
             json!({
                 "section": section,
                 "settings": &self.cfg,
                 "engines": engines,
-                "history": history,
-                "bookmarks": s.data.bookmarks,
-                "downloads": downloads,
+                "history": snap.history,
+                "bookmarks": snap.bookmarks,
+                "downloads": snap.downloads,
                 "allow": self.cfg.adblock_allow,
                 "adblockLists": adblock::status(),
                 "defaultBrowser": s.default_browser,
@@ -892,7 +982,7 @@ impl StateManager {
         pages::shields_html(
             &self.cfg,
             &s.stats,
-            s.data.blocked_total,
+            s.blocked_total,
             supports_block_stats,
             counts,
         )
@@ -985,17 +1075,6 @@ pub fn is_login_cookie(c: &CookieRec) -> bool {
     KEYS.iter().any(|k| n.contains(k)) || n.starts_with("__host-") || n.starts_with("__secure-")
 }
 
-/// The site of `host` holds a login-like cookie (vault snapshot; refreshed on every save).
-pub fn logged_in(cookies: &[CookieRec], host: &str) -> bool {
-    if host.is_empty() {
-        return false;
-    }
-    let site = site_of(host);
-    cookies
-        .iter()
-        .any(|c| is_login_cookie(c) && site_of(&c.domain) == site)
-}
-
 /// Cookie `domain` applies to `host` (exact or parent domain).
 pub fn cookie_for(host: &str, domain: &str) -> bool {
     let d = domain.trim_start_matches('.').to_ascii_lowercase();
@@ -1052,7 +1131,5 @@ mod tests {
         let analytics = sample_cookie("_ga", ".example.com");
         assert!(is_login_cookie(&session));
         assert!(!is_login_cookie(&analytics));
-        assert!(logged_in(&[analytics.clone(), session], "app.example.com"));
-        assert!(!logged_in(&[analytics], "app.example.com"));
     }
 }

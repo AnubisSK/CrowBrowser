@@ -56,6 +56,12 @@ use tao::platform::unix::EventLoopBuilderExtUnix;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Isolated vault helper subprocess: runs before any GTK/AppKit/WebKit initialization,
+    // closes all inherited file descriptors > 2, disables core dumps, and serves stdin/stdout IPC.
+    if std::env::args().nth(1).as_deref() == Some(vault::HELPER_ARG) {
+        return vault::run_helper();
+    }
+
     #[allow(unused_mut)]
     let mut builder = EventLoopBuilder::<AppEvent>::with_user_event();
     #[cfg(target_os = "linux")]
