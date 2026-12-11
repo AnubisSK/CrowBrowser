@@ -76,15 +76,17 @@ make_dmg() (
   hdiutil create -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDRW -size "${SIZE}m" -ov "$TMPDMG" -quiet
   DEV=$(hdiutil attach -readwrite -noverify -noautoopen "$TMPDMG" | awk '/Apple_HFS/ {print $1}')
 
-  # Finder registers a freshly attached volume with a delay; wait up to ~10 s.
-  i=0
-  until osascript -e "tell application \"Finder\" to exists disk \"$NAME\"" 2>/dev/null | grep -q true || [ $i -ge 20 ]; do
-    sleep 0.5
-    i=$((i + 1))
-  done
+  # Skip Finder AppleScript on headless CI runners where WindowServer/Finder is unavailable.
+  if [ -z "$CI" ]; then
+    # Finder registers a freshly attached volume with a delay; wait up to ~10 s.
+    i=0
+    until osascript -e "tell application \"Finder\" to exists disk \"$NAME\"" 2>/dev/null | grep -q true || [ $i -ge 20 ]; do
+      sleep 0.5
+      i=$((i + 1))
+    done
 
-  # Window layout (stored in the volume's .DS_Store). Content area = 660x400 = banner size.
-  osascript <<EOF || echo "Upozornenie: rozloženie okna sa nenastavilo (povoľ ovládanie Findera v Nastavenia > Súkromie > Automatizácia)."
+    # Window layout (stored in the volume's .DS_Store). Content area = 660x400 = banner size.
+    osascript <<EOF || echo "Upozornenie: rozloženie okna sa nenastavilo (povoľ ovládanie Findera v Nastavenia > Súkromie > Automatizácia)."
 tell application "Finder"
   tell disk "$NAME"
     open
@@ -105,10 +107,11 @@ tell application "Finder"
   end tell
 end tell
 EOF
+  fi
 
   # After Finder: it drops the volume icon when it rewrites .DS_Store
   cp assets/Crow.icns "$MNT/.VolumeIcon.icns"
-  SetFile -a C "$MNT"
+  command -v SetFile >/dev/null 2>&1 && SetFile -a C "$MNT" 2>/dev/null || true
 
   sync
   rm -rf "$MNT/.fseventsd"
@@ -119,7 +122,9 @@ EOF
   hdiutil convert "$TMPDMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" -quiet
 
   # Icon of the .dmg file itself (local Finder only; not preserved by downloads)
-  osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSWorkspace.sharedWorkspace.setIconForFileOptions(\$.NSImage.alloc.initWithContentsOfFile('$PWD/assets/Crow.icns'), '$PWD/$DMG', 0)" >/dev/null
+  if [ -z "$CI" ]; then
+    osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSWorkspace.sharedWorkspace.setIconForFileOptions(\$.NSImage.alloc.initWithContentsOfFile('$PWD/assets/Crow.icns'), '$PWD/$DMG', 0)" >/dev/null 2>&1 || true
+  fi
 
   echo "Hotovo: $DMG ($(du -h "$DMG" | cut -f1))"
 )
