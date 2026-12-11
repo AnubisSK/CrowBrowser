@@ -101,8 +101,8 @@
   let D = /*DATA*/;
   let section = D.section || 'settings';
   let query = '';
-  const send = (m) => window.ipc.postMessage(m);
-  const set = (k, v) => { send('set:' + k + '=' + v); D.settings[k] = v; toast(t('saved')); };
+  const send = (cmd) => window.crowBridge.send(cmd);
+  const set = (k, v) => { send({ cmd: 'set-setting', key: k, value: String(v) }); D.settings[k] = v; toast(t('saved')); };
   const root = document.getElementById('root');
 
   function h(tag, props = {}, ...kids) {
@@ -153,7 +153,7 @@
   }
 
   const row = (label, sub, control) => h('div', { class: 'row' }, h('div', {}, label, sub ? h('small', {}, sub) : null), control);
-  const header = (title, ...extra) => h('header', {}, h('h1', {}, title), ...extra, h('button', { id: 'close', title: t('close') + ' (Esc)', onclick: () => send('panel-close') }, '✕'));
+  const header = (title, ...extra) => h('header', {}, h('h1', {}, title), ...extra, h('button', { id: 'close', title: t('close') + ' (Esc)', onclick: () => send({ cmd: 'close-panel' }) }, '✕'));
 
   function host(u) { try { return new URL(u).host; } catch { return u; } }
   // Timestamps are `ms`, never `t`: that name is the translation function.
@@ -165,7 +165,7 @@
     if (d.toDateString() === y.toDateString()) return t('yesterday');
     return d.toLocaleDateString(currentLanguage(), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
   }
-  const openUrl = (u, e) => send((e && (e.metaKey || e.ctrlKey) ? 'open-new:' : 'open:') + u);
+  const openUrl = (u, e) => send({ cmd: 'open-url', url: u, new_tab: !!(e && (e.metaKey || e.ctrlKey)) });
 
   // Ad-block filter lists: sources (downloaded when), rule counts per WebKit list, toggles.
   function adblockLists() {
@@ -186,14 +186,14 @@
           D.settings.adblock_hosts ? t('hosts_desc', when(src('hosts-stevenblack.txt'))) : 'github.com/StevenBlack/hosts',
           seg('adblock_hosts', [['on', t('list_on')], ['off', t('list_off')]])),
         item(t('update_lists_now'), t('update_lists_desc'),
-          h('button', { class: 'btn', onclick: () => send('adblock-update') }, t('update_btn')))));
+          h('button', { class: 'btn', onclick: () => send({ cmd: 'update-adblock-lists' }) }, t('update_btn')))));
   }
 
   // Default browser: status badge + button; the result arrives as `setDefaultBrowser(status)`.
   function defaultBrowserRow() {
     const badge = h('span', { class: 'badge' });
     const btn = h('button', { class: 'btn primary' }, t('set_default'));
-    btn.onclick = () => { btn.disabled = true; send('set-as-default-browser'); };
+    btn.onclick = () => { btn.disabled = true; send({ cmd: 'set-as-default-browser' }); };
     const paint = (st) => {
       badge.classList.toggle('on', !!(st && st.is_default));
       badge.textContent = !st ? t('checking') : !st.available ? t('default_browser_unavailable')
@@ -203,7 +203,7 @@
     };
     window.setDefaultBrowser = (st) => { D.defaultBrowser = st; paint(st); };
     paint(D.defaultBrowser);
-    send('get-default-browser-status');
+    send({ cmd: 'get-default-browser-status' });
     return row(t('default_browser'), null, h('div', { style: 'display:flex;gap:8px;align-items:center' }, badge, btn));
   }
 
@@ -220,7 +220,7 @@
         if (pw[1].value !== pw[2].value) return toast(t('new_pw_mismatch'), true);
         if ([...pw[1].value].length < 8) return toast(t('new_pw_too_short'), true);
         pwBtn.disabled = true; pwBtn.textContent = t('changing');
-        setTimeout(() => send('change-pw:' + JSON.stringify({ old: pw[0].value, new: pw[1].value })), 60);
+        setTimeout(() => send({ cmd: 'change-password', old: pw[0].value, new: pw[1].value }), 60);
       };
       window.pwResult = (ok, msg) => {
         pwBtn.disabled = false; pwBtn.textContent = t('change_password');
@@ -242,7 +242,7 @@
         h('section', {},
           row(t('language'), t('language_hint'), languageSelect()),
           row(t('theme'), null, seg('theme', [['dark', t('theme_dark')], ['light', t('theme_light')], ['system', t('theme_system')]])),
-          row(t('default_zoom'), '⌘+ / ⌘− / ⌘0', select('zoom', [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2].map(z => [z, Math.round(z * 100) + ' %'])))),
+          row(t('default_zoom'), adaptPlatformText('⌘+ / ⌘− / ⌘0'), select('zoom', [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2].map(z => [z, Math.round(z * 100) + ' %'])))),
         h('h2', {}, t('performance')),
         h('section', {},
           row(t('unload_after'), t('unload_desc'),
@@ -253,25 +253,25 @@
             seg('adblock', [['on', t('switch_on')], ['off', t('switch_off')]])),
           adblockLists(),
           row(t('gamepad_setting'), t('gamepad_setting_desc'), seg('gamepad_enabled', [['on', t('switch_on')], ['off', t('switch_off')]])),
-          row(t('gamepad_test'), t('gamepad_test_desc'), h('button', { class: 'btn', onclick: () => send('open-new:crow:gamepad') }, t('gamepad_test_open'))),
+          row(t('gamepad_test'), t('gamepad_test_desc'), h('button', { class: 'btn', onclick: () => send({ cmd: 'open-url', url: 'crow:gamepad', new_tab: true }) }, t('gamepad_test_open'))),
           row(t('whitelist'), D.allow.length ? null : t('whitelist_empty'),
             D.allow.length ? h('div', {}, ...D.allow.map(d => {
               const b = h('button', { class: 'btn', title: t('remove_exception') }, d + ' ×');
-              b.onclick = () => { send('adblock-allow:' + d); b.remove(); };
+              b.onclick = () => { send({ cmd: 'toggle-adblock-site', host: d }); b.remove(); };
               return b;
             })) : null),
-          row(t('clear_history'), null, confirmBtn(t('clear_data'), () => { send('clear:history'); toast(t('history_cleared')); })),
-          row(t('clear_cookies'), t('clear_cookies_desc'), confirmBtn(t('clear_data'), () => { send('clear:cookies'); toast(t('cookies_cleared')); })),
-          row(t('clear_downloads'), t('clear_downloads_desc'), confirmBtn(t('clear_data'), () => { send('clear:downloads'); toast(t('list_cleared')); }))),
+          row(t('clear_history'), null, confirmBtn(t('clear_data'), () => { send({ cmd: 'clear-data', target: 'history' }); toast(t('history_cleared')); })),
+          row(t('clear_cookies'), t('clear_cookies_desc'), confirmBtn(t('clear_data'), () => { send({ cmd: 'clear-data', target: 'cookies' }); toast(t('cookies_cleared')); })),
+          row(t('clear_downloads'), t('clear_downloads_desc'), confirmBtn(t('clear_data'), () => { send({ cmd: 'clear-data', target: 'downloads' }); toast(t('list_cleared')); }))),
         h('h2', {}, t('encryption')),
         h('section', {},
           row(t('vault_title'), t('vault_desc'),
-            h('button', { class: 'btn', onclick: () => send('lock') }, t('lock') + ' (⌃⌘L)')),
+            h('button', { class: 'btn', onclick: () => send({ cmd: 'lock-vault' }) }, t('lock') + adaptPlatformText(' (⌃⌘L)'))),
           h('div', { class: 'pw' }, ...pw, pwBtn)),
         h('h2', {}, t('updates')),
         h('section', {},
           row('CrowBrowser ' + D.version, null,
-            h('button', { class: 'btn', onclick: () => { send('update-check'); toast(t('checking')); } }, t('check_updates'))),
+            h('button', { class: 'btn', onclick: () => { send({ cmd: 'check-updates' }); toast(t('checking')); } }, t('check_updates'))),
           row(t('auto_updates'), t('auto_updates_desc'),
             seg('updates', [['on', t('switch_on')], ['off', t('switch_off')]]))),
       ];
@@ -279,7 +279,7 @@
 
     about() {
       const REPO = 'https://github.com/AnubisSK/CrowBrowser';
-      const link = (label, url) => h('button', { class: 'btn', onclick: () => send('open-new:' + url) }, label);
+      const link = (label, url) => h('button', { class: 'btn', onclick: () => send({ cmd: 'open-url', url, new_tab: true }) }, label);
       const p = (text) => h('div', { class: 'row' }, h('div', {}, text));
       return [
         header(t('about')),
@@ -300,15 +300,15 @@
       const u = D.update;
       if (!u) return [header(t('update_title')), h('section', {},
         row(t('up_to_date', D.version), null,
-          h('button', { class: 'btn', onclick: () => send('update-check') }, t('check_again'))))];
+          h('button', { class: 'btn', onclick: () => send({ cmd: 'check-updates' }) }, t('check_again'))))];
       const get = u.asset
-        ? h('button', { class: 'btn primary', onclick: () => send('update-get') }, D.updateBusy ? t('downloading') : t('download_installer'))
-        : h('button', { class: 'btn', onclick: () => send('open-new:' + u.page) }, t('open_github'));
+        ? h('button', { class: 'btn primary', onclick: () => send({ cmd: 'download-update' }) }, D.updateBusy ? t('downloading') : t('download_installer'))
+        : h('button', { class: 'btn', onclick: () => send({ cmd: 'open-url', url: u.page, new_tab: true }) }, t('open_github'));
       if (D.updateBusy) get.disabled = true;
       const list = h('div', { class: 'list' });
       if (!u.notes.length) list.append(h('div', { class: 'empty' }, t('no_notes')));
       for (const n of u.notes) list.append(h('div', { class: 'item' },
-        h('div', { class: 'main', onclick: () => send('open-new:' + n.url), title: n.url },
+        h('div', { class: 'main', onclick: () => send({ cmd: 'open-url', url: n.url, new_tab: true }), title: n.url },
           h('div', { class: 'title' }, n.msg), h('div', { class: 'sub' }, n.sha))));
       return [
         header(t('update_title')),
@@ -337,13 +337,13 @@
             h('span', { class: 'time' }, fmtTime(e.time)),
             h('div', { class: 'main', onclick: (ev) => openUrl(e.url, ev), title: e.url },
               h('div', { class: 'title' }, e.title || host(e.url)), h('div', { class: 'sub' }, e.url)),
-            h('button', { class: 'del', title: t('remove'), onclick: () => send('hist-del:' + e.time) }, '×')));
+            h('button', { class: 'del', title: t('remove'), onclick: () => send({ cmd: 'delete-history-item', time: e.time }) }, '×')));
         }
         listWrap.replaceChildren(...out);
       }
       renderList();
       setTimeout(() => search.focus(), 0);
-      return [header(t('history'), search, confirmBtn(t('clear_all'), () => send('clear:history'))), listWrap];
+      return [header(t('history'), search, confirmBtn(t('clear_all'), () => send({ cmd: 'clear-data', target: 'history' }))), listWrap];
     },
 
     bookmarks() {
@@ -352,7 +352,7 @@
       for (const b of D.bookmarks) list.append(h('div', { class: 'item' },
         h('div', { class: 'main', onclick: (ev) => openUrl(b.url, ev), title: b.url },
           h('div', { class: 'title' }, b.title || host(b.url)), h('div', { class: 'sub' }, b.url)),
-        h('button', { class: 'del', title: t('remove'), onclick: () => send('bm-del:' + b.url) }, '×')));
+        h('button', { class: 'del', title: t('remove'), onclick: () => send({ cmd: 'delete-bookmark', url: b.url }) }, '×')));
       return [header(t('bookmarks')), list];
     },
 
@@ -370,11 +370,11 @@
               h('div', { class: 'sub' }, (r.last_used ? t('last_used', fmtDay(r.last_used) + ' ' + fmtTime(r.last_used)) : t('no_history')) + ' · ' + t('cookies_count', r.cookies))),
             h('span', { class: 'user', title: t('no_names_stored') }, r.username || '—'),
             h('span', { class: 'badge' + (r.has_session ? ' on' : '') }, t(r.has_session ? 'active_session' : 'cookies_only')),
-            confirmBtn(t('revoke'), () => { send('delete-vault-session:' + r.domain); row.remove(); }));
+            confirmBtn(t('revoke'), () => { send({ cmd: 'revoke-vault-session', site: r.domain }); row.remove(); }));
           return row;
         }));
       };
-      send('get-vault-sessions');
+      send({ cmd: 'get-vault-sessions' });
       return [
         header(t('active_sessions')),
         h('p', { class: 'note', style: 'color:var(--mute);margin:-8px 4px 14px;font-size:12px' },
@@ -390,21 +390,21 @@
       for (const d of D.downloads) {
         const name = d.path.split('/').pop();
         list.append(h('div', { class: 'item' },
-          h('div', { class: 'main', onclick: () => d.state === 'done' && send('reveal-file:' + d.path), title: d.path },
+          h('div', { class: 'main', onclick: () => d.state === 'done' && send({ cmd: 'reveal-downloaded-file', path: d.path }), title: d.path },
             h('div', { class: 'title' }, name), h('div', { class: 'sub' }, host(d.url) + ' · ' + fmtDay(d.time) + ' ' + fmtTime(d.time))),
           h('span', { class: 'state ' + d.state }, label[d.state] || d.state),
-          d.state === 'done' ? h('button', { class: 'btn', onclick: () => send('reveal-file:' + d.path) }, t('show_in_finder')) : null));
+          d.state === 'done' ? h('button', { class: 'btn', onclick: () => send({ cmd: 'reveal-downloaded-file', path: d.path }) }, t('show_in_finder')) : null));
       }
-      return [header(t('downloads'), confirmBtn(t('clear_list'), () => send('clear:downloads'))), list];
+      return [header(t('downloads'), confirmBtn(t('clear_list'), () => send({ cmd: 'clear-data', target: 'downloads' }))), list];
     },
   };
 
-  // UI language (sent as `set-language:<code>`, stored in the vault; all UI views switch at once).
+  // UI language (stored in the vault; all UI views switch at once).
   function languageSelect() {
     const s = h('select', { id: 'lang-select' });
     for (const [v, label] of [['sk', 'Slovenčina'], ['cs', 'Čeština'], ['en', 'English'], ['de', 'Deutsch']])
       s.add(new Option(label, v, false, v === currentLanguage()));
-    s.onchange = () => send('set-language:' + s.value);
+    s.onchange = () => send({ cmd: 'set-language', code: s.value });
     return s;
   }
   window.onLanguage = () => { news.textContent = t('whats_new_version', D.version); render(); };
@@ -421,12 +421,12 @@
     if (section !== 'settings' || JSON.stringify(D.adblockLists) !== lists) render();
   }
 
-  document.querySelectorAll('nav button').forEach(b => b.onclick = () => { show(b.dataset.s); send('panel-section:' + b.dataset.s); });
+  document.querySelectorAll('nav button').forEach(b => b.onclick = () => { show(b.dataset.s); send({ cmd: 'switch-panel-section', section: b.dataset.s }); });
   // Built-in offline changelog, opened in a new tab (no network, no IPC there).
   const news = document.getElementById('news');
   news.textContent = t('whats_new_version', D.version);
-  news.onclick = () => send('open-new:crow:changelog');
-  document.onkeydown = (e) => { if (e.key === 'Escape' && !['INPUT', 'SELECT'].includes(document.activeElement.tagName)) send('panel-close'); };
+  news.onclick = () => send({ cmd: 'open-url', url: 'crow:changelog', new_tab: true });
+  document.onkeydown = (e) => { if (e.key === 'Escape' && !['INPUT', 'SELECT'].includes(document.activeElement.tagName)) send({ cmd: 'close-panel' }); };
   render();
 </script>
 </body>

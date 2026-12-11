@@ -6,7 +6,7 @@
 //! own run-loop thread until exit, so the bridge is started once (when some site may use gamepads)
 //! and never recreated. Dropping the bridge stops and joins the worker.
 
-use crate::{adblock::PAD_ID, protocol::AppEvent};
+use crate::{adblock::PAD_ID, pages::GAMEPAD_URL, protocol::{AppEvent, TabId}, settings::Settings};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, MappingSource};
 use serde::Serialize;
 use std::{
@@ -273,4 +273,59 @@ fn snapshot(gilrs: &Gilrs, slots: &[Option<GamepadId>]) -> Vec<GamepadSnapshot> 
             })
         })
         .collect()
+}
+
+/// Encapsulates the lazy `gamepad::Bridge` worker lifecycle and active-tab targeting so `app.rs`
+/// never manages controller polling internals directly.
+#[derive(Default)]
+pub struct GamepadManager {
+    bridge: Option<Bridge>,
+    /// `(tab_id, url, loading)` currently receiving controller snapshots.
+    target: Option<(TabId, String, bool)>,
+}
+
+impl GamepadManager {
+    pub fn sync(
+        &mut self,
+        proxy: &EventLoopProxy<AppEvent>,
+        cfg: &Settings,
+        focused: bool,
+        ready: bool,
+        active_tab: Option<(TabId, &str, &str, bool, bool)>, // (id, url, host, internal, loading)
+    ) {
+        if self.bridge.is_none() && cfg.gamepad_anywhere() {
+            self.bridge = Some(Bridge::start(proxy.clone()));
+        }
+        let Some(bridge) = &self.bridge else { return };
+        let target = if focused && ready {
+            active_tab.and_then(|(id, url, host, internal, loading)| {
+                let on = if internal {
+                    url == GAMEPAD_URL && cfg.gamepad_enabled
+                } else {
+                    url.starts_with("http") && cfg.gamepad_for(host)
+                };
+                on.then(|| (id, url.to_string(), loading))
+            })
+        } else {
+            None
+        };
+        if target != self.target {
+            bridge.resync();
+            self.target = target;
+        }
+        bridge.set_active(self.target.is_some());
+    }
+
+    pub fn targets(&self, tab_id: TabId) -> bool {
+        self.target.as_ref().is_some_and(|(id, ..)| *id == tab_id)
+    }
+
+    pub fn pads(&self) -> Option<Vec<PadInfo>> {
+        self.bridge.as_ref().map(Bridge::pads)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.bridge = None;
+        self.target = None;
+    }
 }

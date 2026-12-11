@@ -7,12 +7,14 @@ use crate::{
         game_page, gamepad_diag_js, internal_address, internal_page, interstitial, is_internal,
         to_url,
     },
-    protocol::{AppEvent, Container, SaveFollowUp, TlsState, UiOrigin, ViewId},
+    protocol::{
+        AppCommand, AppEvent, ClearTarget, Container, PanelSection, SaveFollowUp, TlsState,
+        UiOrigin, ViewId,
+    },
     settings::{self, ENGINES, Settings},
     update,
     vault::{self, Bookmark, CookieRec, Download, HistoryEntry, MAX_HISTORY, Vault, VaultData},
 };
-use serde::Deserialize;
 use serde_json::json;
 use std::{
     cell::RefCell,
@@ -599,12 +601,13 @@ impl<B: WebViewBackend> App<B> {
     }
 
     fn ui_view(&mut self, origin: UiOrigin, html: &str, rect: Rect) -> Option<ViewId> {
-        const CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'\">";
         let i18n = include_str!("i18n.js")
             .replace("/*LOCALES*/", include_str!("locales.json"))
             .replace("/*LANG*/", &js(&self.lang))
             .replace("</", "<\\/");
-        let html = html.replacen("<head>", &format!("<head>{CSP}<script>{i18n}</script>"), 1);
+        // `backend::prepare_ui_html` prepends the CSP meta and frozen `window.crowBridge` right
+        // after `<head>`, so `crowBridge` is guaranteed to initialize before `i18n.js` executes.
+        let html = html.replacen("<head>", &format!("<head><script>{i18n}</script>"), 1);
         let bg = self.bg();
         self.backend
             .create_ui_view(UiViewSpec {
@@ -689,10 +692,18 @@ impl<B: WebViewBackend> App<B> {
 
     pub fn handle(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::Menu(cmd) => self.command(&cmd),
-            AppEvent::Ipc { origin: _, mut payload } => {
-                self.command(&payload);
-                payload.zeroize(); // may contain a password
+            AppEvent::Menu(id) => {
+                if let Some(cmd) = AppCommand::from_shortcut(&id) {
+                    self.dispatch(UiOrigin::SystemMenu, cmd);
+                }
+            }
+            AppEvent::Ipc { origin, mut payload } => {
+                let parsed = serde_json::from_str::<AppCommand>(&payload);
+                payload.zeroize(); // may contain a master password
+                match parsed {
+                    Ok(cmd) => self.dispatch(origin, cmd),
+                    Err(e) => eprintln!("[CrowBrowser] rejected malformed IPC from {origin:?}: {e}"),
+                }
             }
             AppEvent::PageLoad { tab, started, url } => self.page_load(tab, started, url),
             AppEvent::Title { tab, title } => self.title(tab, title),
@@ -729,6 +740,7 @@ impl<B: WebViewBackend> App<B> {
             AppEvent::CookiesRestored => self.restored(true),
             AppEvent::SiteCookies { cookies, clear } => self.site_cookies(cookies, clear),
             AppEvent::VaultSessions { cookies, revoke } => self.vault_sessions(cookies, revoke),
+            AppEvent::RefreshVaultSessions => self.request_sessions(None),
             AppEvent::RulesCached { id, hash } => {
                 let (p, p2) = (self.proxy.clone(), self.proxy.clone());
                 let ok = move || {
@@ -963,23 +975,26 @@ impl<B: WebViewBackend> App<B> {
         }
     }
 
-    fn command(&mut self, cmd: &str) {
-        let (name, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
-        match name {
+    fn dispatch(&mut self, origin: UiOrigin, cmd: AppCommand) {
+        if !origin.allows(&cmd) {
+            eprintln!("[CrowBrowser] denied command {cmd:?} from unauthorized origin {origin:?}");
+            return;
+        }
+        match cmd {
             // Only while the press that asked for it is still held (IPC is async: after a quick
             // click the button is already up) and never in fullscreen, where there is nothing to move.
-            "drag" => {
+            AppCommand::DragWindow => {
                 if self.backend.window().fullscreen().is_none() && self.backend.left_button_down() {
                     let _ = self.backend.window().drag_window();
                 }
             }
-            "quit" | "win-close" => self.quit(),
-            "win-min" => self.backend.window().set_minimized(true),
-            "win-max" => {
+            AppCommand::Quit => self.quit(),
+            AppCommand::MinimizeWindow => self.backend.window().set_minimized(true),
+            AppCommand::ToggleMaximizeWindow => {
                 let w = self.backend.window();
                 w.set_maximized(!w.is_maximized());
             }
-            "fullscreen" => {
+            AppCommand::ToggleFullscreen => {
                 let w = self.backend.window();
                 w.set_fullscreen(if w.fullscreen().is_some() {
                     None
@@ -987,33 +1002,28 @@ impl<B: WebViewBackend> App<B> {
                     Some(Fullscreen::Borderless(None))
                 });
             }
-            "unlock" | "create" | "reset" if self.s.is_none() => self.lock_cmd(name, arg),
-            _ if self.s.as_ref().is_some_and(|s| s.ready) => self.session_cmd(name, arg),
-            _ => {}
-        }
-    }
-
-    fn lock_cmd(&mut self, name: &str, arg: &str) {
-        match name {
-            "unlock" => match Vault::unlock(arg) {
-                Ok((vault, data)) => self.start(vault, data),
-                Err(e) => self.lock_fail(e),
-            },
-            "create" if !Vault::exists() => {
-                if arg.chars().count() < 8 {
+            AppCommand::UnlockVault { password } if self.s.is_none() => {
+                match Vault::unlock(password.as_str()) {
+                    Ok((vault, data)) => self.start(vault, data),
+                    Err(e) => self.lock_fail(e),
+                }
+            }
+            AppCommand::CreateVault { password } if self.s.is_none() && !Vault::exists() => {
+                if password.as_str().chars().count() < 8 {
                     return self.lock_fail("pw_too_short");
                 }
-                let vault = Vault::create(arg);
+                let vault = Vault::create(password.as_str());
                 let data = VaultData::default();
                 match vault.save(&data) {
                     Ok(()) => self.start(vault, data),
                     Err(_) => self.lock_fail("vault_save_failed"),
                 }
             }
-            "reset" => {
+            AppCommand::ResetVault if self.s.is_none() => {
                 Vault::destroy();
                 self.show_lock();
             }
+            other if self.s.as_ref().is_some_and(|s| s.ready) => self.dispatch_session(other),
             _ => {}
         }
     }
@@ -1702,10 +1712,7 @@ impl<B: WebViewBackend> App<B> {
             return self.backend.delete_cookies(
                 &gone,
                 Box::new(move || {
-                    let _ = p.send_event(AppEvent::Ipc {
-                        origin: UiOrigin::Panel,
-                        payload: "get-vault-sessions".into(),
-                    });
+                    let _ = p.send_event(AppEvent::RefreshVaultSessions);
                 }),
             );
         }
@@ -1996,29 +2003,54 @@ impl<B: WebViewBackend> App<B> {
         }
     }
 
-    fn session_cmd(&mut self, name: &str, arg: &str) {
+    fn open_panel(&mut self, section: PanelSection) {
         let Some(s) = self.s.as_mut() else { return };
-        match name {
-            "new-tab" => self.open_tab(self.cfg.homepage.clone()),
-            "close-tab" => {
-                let idx = arg.parse().ok().map_or(Some(s.active), |id| s.tab_idx(id));
+        let sec = section.as_str();
+        s.close_site(&mut self.backend);
+        if s.panel.is_some() && s.panel_section == sec {
+            s.close_panel(&mut self.backend);
+            s.sync(&self.backend, &self.cfg);
+        } else if let Some(p) = s.panel {
+            self.backend.eval(p, &format!("show({})", js(sec)));
+            s.panel_section = sec.to_string();
+            s.sync(&self.backend, &self.cfg);
+        } else {
+            let data = s.panel_data(&self.cfg, sec).replace("</", "<\\/");
+            let html = include_str!("panel.html").replace("/*DATA*/", &data);
+            let rect = content_rect(self.backend.window(), s.top());
+            let view = self.ui_view(UiOrigin::Panel, &html, rect);
+            if let Some(s) = self.s.as_mut() {
+                s.panel = view;
+                s.panel_section = sec.to_string();
+                s.sync(&self.backend, &self.cfg);
+            }
+        }
+    }
+
+    fn dispatch_session(&mut self, cmd: AppCommand) {
+        let Some(s) = self.s.as_mut() else { return };
+        match cmd {
+            AppCommand::NewTab { container } => {
+                if container != Container::Default {
+                    s.close_site(&mut self.backend);
+                } else if s.site.is_some() {
+                    s.close_site(&mut self.backend);
+                }
+                self.open_tab_in(self.cfg.homepage.clone(), container);
+            }
+            AppCommand::CloseTab { id } => {
+                let idx = id.map_or(Some(s.active), |tid| s.tab_idx(tid));
                 if let Some(i) = idx {
                     self.close_tab(i);
                 }
             }
-            "reopen-tab" => {
+            AppCommand::ReopenClosedTab => {
                 if let Some(url) = s.closed.pop() {
                     self.open_tab(url);
                 }
             }
-            "move-tab" => {
-                let (id, to) = arg.split_once(':').unwrap_or((arg, ""));
-                let (Some(from), Ok(to)) = (
-                    id.parse().ok().and_then(|id| s.tab_idx(id)),
-                    to.parse::<usize>(),
-                ) else {
-                    return;
-                };
+            AppCommand::MoveTab { id, to } => {
+                let Some(from) = s.tab_idx(id) else { return };
                 let to = to.min(s.tabs.len() - 1);
                 if from != to {
                     let active = s.tabs[s.active].id;
@@ -2029,9 +2061,9 @@ impl<B: WebViewBackend> App<B> {
                 }
                 s.sync(&self.backend, &self.cfg);
             }
-            "update-check" => update::check(self.proxy.clone(), true),
-            "update-show" => self.session_cmd("panel", "update"),
-            "update-dismiss" => {
+            AppCommand::CheckUpdates => update::check(self.proxy.clone(), true),
+            AppCommand::ShowUpdatePanel => self.open_panel(PanelSection::Update),
+            AppCommand::DismissUpdateBar => {
                 s.update_bar = false;
                 self.resize();
                 if let Some(s) = &self.s {
@@ -2039,7 +2071,7 @@ impl<B: WebViewBackend> App<B> {
                 }
             }
             // The click is the explicit confirmation; the file is verified and only revealed.
-            "update-get" => {
+            AppCommand::DownloadUpdate => {
                 if s.update_busy {
                     return;
                 }
@@ -2054,23 +2086,22 @@ impl<B: WebViewBackend> App<B> {
                 s.sync(&self.backend, &self.cfg);
                 s.refresh_panel(&self.backend, &self.cfg);
             }
-            "select" => {
-                if let Some(i) = arg.parse().ok().and_then(|id| s.tab_idx(id)) {
+            AppCommand::SelectTab { id } => {
+                if let Some(i) = s.tab_idx(id) {
                     self.activate(i);
                 }
             }
-            "tab" => {
-                let n: usize = arg.parse().unwrap_or(1);
-                let i = if n >= 9 {
+            AppCommand::SelectTabIndex { index } => {
+                let i = if index >= 9 {
                     s.tabs.len().saturating_sub(1)
                 } else {
-                    n.saturating_sub(1)
+                    index.saturating_sub(1)
                 };
                 self.activate(i);
             }
-            "next-tab" | "prev-tab" => {
+            AppCommand::NextTab | AppCommand::PrevTab => {
                 let len = s.tabs.len().max(1);
-                let i = if name == "next-tab" {
+                let i = if matches!(cmd, AppCommand::NextTab) {
                     (s.active + 1) % len
                 } else {
                     (s.active + len - 1) % len
@@ -2079,7 +2110,9 @@ impl<B: WebViewBackend> App<B> {
             }
             // Reload on the certificate interstitial or the crash page loads the URL itself (a
             // plain reload would only repeat the local page); a built-in page is rendered again.
-            "reload" if s.cur().is_some_and(|t| t.tls_error || t.internal || t.crashed || t.net_error) => {
+            AppCommand::Reload
+                if s.cur().is_some_and(|t| t.tls_error || t.internal || t.crashed || t.net_error) =>
+            {
                 let i = s.active;
                 let page = s.internal(&self.backend, &s.tabs[i].url, &self.cfg);
                 let t = &mut s.tabs[i];
@@ -2091,37 +2124,49 @@ impl<B: WebViewBackend> App<B> {
                     }
                 }
             }
-            "back" | "forward" | "reload" | "stop" => {
+            AppCommand::Back | AppCommand::Forward | AppCommand::Reload | AppCommand::StopLoading => {
                 if let Some(v) = s.view() {
-                    match name {
-                        "back" => self.backend.eval(v, "history.back()"),
-                        "forward" => self.backend.eval(v, "history.forward()"),
-                        "reload" => self.backend.reload(v),
+                    match cmd {
+                        AppCommand::Back => self.backend.eval(v, "history.back()"),
+                        AppCommand::Forward => self.backend.eval(v, "history.forward()"),
+                        AppCommand::Reload => self.backend.reload(v),
                         _ => self.backend.eval(v, "window.stop()"),
                     }
                 }
             }
-            "home" => self.navigate(self.cfg.homepage.clone()),
-            "go" if !arg.trim().is_empty() => {
-                let input = arg.trim();
-                let url = if is_internal(input) { input.to_string() } else { to_url(input, self.cfg.search_prefix()) };
+            AppCommand::GoHome => self.navigate(self.cfg.homepage.clone()),
+            AppCommand::NavigateInput { input } => {
+                let trimmed = input.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let url = if is_internal(trimmed) {
+                    trimmed.to_string()
+                } else {
+                    to_url(trimmed, self.cfg.search_prefix())
+                };
                 self.navigate(url);
             }
-            "open" => self.navigate(arg.to_string()),
-            "open-new" => self.open_tab(arg.to_string()),
-            "location" => {
+            AppCommand::OpenUrl { url, new_tab } => {
+                if new_tab {
+                    self.open_tab(url);
+                } else {
+                    self.navigate(url);
+                }
+            }
+            AppCommand::FocusLocation => {
                 self.backend.focus(s.toolbar);
                 s.eval(&self.backend, "focusUrl()");
             }
-            "zoom-in" | "zoom-out" | "zoom-reset" => {
+            AppCommand::ZoomIn | AppCommand::ZoomOut | AppCommand::ZoomReset => {
                 let z = s.zoom;
-                s.zoom = match name {
-                    "zoom-in" => ZOOM_STEPS
+                s.zoom = match cmd {
+                    AppCommand::ZoomIn => ZOOM_STEPS
                         .iter()
                         .copied()
                         .find(|x| *x > z + 0.001)
                         .unwrap_or(z),
-                    "zoom-out" => ZOOM_STEPS
+                    AppCommand::ZoomOut => ZOOM_STEPS
                         .iter()
                         .rev()
                         .copied()
@@ -2134,34 +2179,27 @@ impl<B: WebViewBackend> App<B> {
                 }
                 s.note(&self.backend, "zoom_level", &[&(s.zoom * 100.0).round().to_string()]);
             }
-            "find" if arg.is_empty() => self.set_find(true),
-            "find" => {
-                #[derive(Deserialize)]
-                struct Req {
-                    q: String,
-                    dir: String,
-                }
-                let (Ok(r), Some(v)) = (serde_json::from_str::<Req>(arg), s.view()) else {
-                    return;
-                };
+            AppCommand::OpenFind => self.set_find(true),
+            AppCommand::FindQuery { q, dir } => {
+                let Some(v) = s.view() else { return };
                 let p = self.proxy.clone();
                 self.backend.eval_with_callback(
                     v,
-                    &format!("{FIND_JS}({},{})", js(&r.q), js(&r.dir)),
+                    &format!("{FIND_JS}({},{})", js(&q), js(dir.as_str())),
                     Box::new(move |res| {
                         let _ = p.send_event(AppEvent::FindResult(res));
                     }),
                 );
             }
-            "find-next" | "find-prev" => {
+            AppCommand::FindNext | AppCommand::FindPrev => {
                 if s.find_open {
-                    s.eval(&self.backend, &format!("findStep({})", name == "find-prev"));
+                    s.eval(&self.backend, &format!("findStep({})", matches!(cmd, AppCommand::FindPrev)));
                 } else {
                     self.set_find(true);
                 }
             }
-            "find-close" => self.set_find(false),
-            "bookmark" => {
+            AppCommand::CloseFind => self.set_find(false),
+            AppCommand::ToggleBookmark => {
                 let Some(t) = s.cur().filter(|t| t.url.starts_with("http")) else {
                     return;
                 };
@@ -2178,46 +2216,23 @@ impl<B: WebViewBackend> App<B> {
                 s.sync(&self.backend, &self.cfg);
                 s.refresh_panel(&self.backend, &self.cfg);
             }
-            "bm-del" => {
-                s.data.bookmarks.retain(|b| b.url != arg);
+            AppCommand::DeleteBookmark { url } => {
+                s.data.bookmarks.retain(|b| b.url != url);
                 s.dirty = true;
                 s.sync(&self.backend, &self.cfg);
                 s.refresh_panel(&self.backend, &self.cfg);
             }
-            "hist-del" => {
-                if let Ok(time) = arg.parse::<u64>() {
-                    s.data.history.retain(|e| e.time != time);
-                    s.dirty = true;
-                    s.refresh_panel(&self.backend, &self.cfg);
-                }
+            AppCommand::DeleteHistoryItem { time } => {
+                s.data.history.retain(|e| e.time != time);
+                s.dirty = true;
+                s.refresh_panel(&self.backend, &self.cfg);
             }
-            "panel" => {
-                let arg = panel_section(arg);
-                s.close_site(&mut self.backend);
-                if s.panel.is_some() && s.panel_section == arg {
-                    s.close_panel(&mut self.backend);
-                    s.sync(&self.backend, &self.cfg);
-                } else if let Some(p) = s.panel {
-                    self.backend.eval(p, &format!("show({})", js(arg)));
-                    s.panel_section = arg.to_string();
-                    s.sync(&self.backend, &self.cfg);
-                } else {
-                    let data = s.panel_data(&self.cfg, arg).replace("</", "<\\/");
-                    let html = include_str!("panel.html").replace("/*DATA*/", &data);
-                    let rect = content_rect(self.backend.window(), s.top());
-                    let view = self.ui_view(UiOrigin::Panel, &html, rect);
-                    if let Some(s) = self.s.as_mut() {
-                        s.panel = view;
-                        s.panel_section = arg.to_string();
-                        s.sync(&self.backend, &self.cfg);
-                    }
-                }
-            }
-            "panel-section" => {
-                s.panel_section = panel_section(arg).to_string();
+            AppCommand::TogglePanel { section } => self.open_panel(section),
+            AppCommand::SwitchPanelSection { section } => {
+                s.panel_section = section.as_str().to_string();
                 s.sync(&self.backend, &self.cfg);
             }
-            "panel-close" => {
+            AppCommand::ClosePanel => {
                 if s.views_stale {
                     let active = s.active;
                     return self.activate(active); // closes the panel too
@@ -2225,13 +2240,12 @@ impl<B: WebViewBackend> App<B> {
                 s.close_panel(&mut self.backend);
                 s.sync(&self.backend, &self.cfg);
             }
-            "set" => {
-                let (k, v) = arg.split_once('=').unwrap_or((arg, ""));
-                if !self.cfg.set(k, v) {
+            AppCommand::SetSetting { key, value } => {
+                if !self.cfg.set(&key, &value) {
                     return;
                 }
                 s.dirty = true;
-                match k {
+                match key.as_str() {
                     "theme" => {
                         self.backend.set_theme(theme_of(&self.cfg.theme));
                         let bg = if self.backend.is_light_theme() { BG_LIGHT } else { BG_DARK };
@@ -2257,7 +2271,7 @@ impl<B: WebViewBackend> App<B> {
                         return self.shim_changed(false);
                     }
                     "adblock_easylist" | "adblock_hosts" => {
-                        let (on, hosts) = match k {
+                        let (on, hosts) = match key.as_str() {
                             "adblock_hosts" => (self.cfg.adblock_hosts, true),
                             _ => (self.cfg.adblock_easylist, false),
                         };
@@ -2276,7 +2290,7 @@ impl<B: WebViewBackend> App<B> {
                 s.sync(&self.backend, &self.cfg);
                 self.persist(SaveFollowUp::Nothing);
             }
-            "adblock-update" => {
+            AppCommand::UpdateAdblockLists => {
                 let (easylist, hosts) = (self.cfg.adblock_easylist, self.cfg.adblock_hosts);
                 let all: Vec<_> = adblock::SOURCES
                     .iter()
@@ -2286,7 +2300,7 @@ impl<B: WebViewBackend> App<B> {
                 refresh_rules(self.proxy.clone(), all, true);
             }
             // Global switch; takes effect immediately on all loaded tabs.
-            "toggle-adblock" => {
+            AppCommand::ToggleAdblockGlobal => {
                 self.cfg.adblock = !self.cfg.adblock;
                 self.backend.set_adblock_default(self.cfg.adblock);
                 s.apply_rules_all(&self.backend, &self.cfg);
@@ -2294,14 +2308,13 @@ impl<B: WebViewBackend> App<B> {
                 s.dirty = true;
                 self.adblock_changed();
             }
-            // Toggles a site on the allowlist (empty arg = current tab's site), then reloads its tabs.
-            "adblock-allow" => {
-                let host = if arg.is_empty() {
-                    s.cur().map(|t| host_of(&t.url)).unwrap_or_default()
-                } else {
-                    arg.to_ascii_lowercase()
+            // Toggles a site on the allowlist (None/empty = current tab's site), then reloads its tabs.
+            AppCommand::ToggleAdblockSite { host } => {
+                let raw = match host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                    Some(h) => h.to_ascii_lowercase(),
+                    None => s.cur().map(|t| host_of(&t.url)).unwrap_or_default(),
                 };
-                let host = host.trim_start_matches("www.").to_string();
+                let host = raw.trim_start_matches("www.").to_string();
                 let valid = host.contains('.') || host == "localhost";
                 if !valid
                     || !host
@@ -2336,36 +2349,31 @@ impl<B: WebViewBackend> App<B> {
                 s.dirty = true;
                 self.adblock_changed();
             }
-            "clear" => {
-                match arg {
-                    "history" => s.data.history.clear(),
-                    "downloads" => s.data.downloads.retain(|d| d.state == "active"),
-                    "cookies" => {
+            AppCommand::ClearData { target } => {
+                match target {
+                    ClearTarget::History => s.data.history.clear(),
+                    ClearTarget::Downloads => s.data.downloads.retain(|d| d.state == "active"),
+                    ClearTarget::Cookies => {
                         s.cookie_epoch += 1;
                         self.backend.clear_default_store(Box::new(|| {}));
                         s.data.cookies.clear();
                     }
-                    _ => return,
                 }
                 s.dirty = true;
                 s.refresh_panel(&self.backend, &self.cfg);
             }
             // Downloads are never opened/executed, only shown in the file manager.
-            "reveal-file" => {
+            AppCommand::RevealDownloadedFile { path } => {
                 if s.data
                     .downloads
                     .iter()
-                    .any(|d| d.path == arg && d.state == "done")
+                    .any(|d| d.path == path && d.state == "done")
                 {
-                    self.backend.reveal_file(arg);
+                    self.backend.reveal_file(&path);
                 }
             }
-            "dl-allow" | "dl-deny" => {
-                let Some(i) = arg
-                    .parse()
-                    .ok()
-                    .and_then(|id: u32| s.asks.iter().position(|a| a.id == id))
-                else {
+            AppCommand::DownloadDecision { id, allow } => {
+                let Some(i) = s.asks.iter().position(|a| a.id == id) else {
                     return;
                 };
                 let a = s.asks.remove(i);
@@ -2373,7 +2381,7 @@ impl<B: WebViewBackend> App<B> {
                     .tab
                     .and_then(|t| s.tab_idx(t))
                     .and_then(|i| s.tabs[i].view);
-                self.backend.decide_download(a.key, name == "dl-allow", &a.url, view);
+                self.backend.decide_download(a.key, allow, &a.url, view);
                 if s.asks.is_empty() {
                     self.resize();
                 }
@@ -2381,25 +2389,17 @@ impl<B: WebViewBackend> App<B> {
                     s.sync(&self.backend, &self.cfg);
                 }
             }
-            "change-pw" => {
-                #[derive(Deserialize)]
-                struct Req {
-                    old: String,
-                    new: String,
-                }
-                let Ok(mut r) = serde_json::from_str::<Req>(arg) else {
-                    return;
-                };
-                let (ok, msg) = if !s.vault.verify(&r.old) {
+            AppCommand::ChangePassword { old, new } => {
+                let (ok, msg) = if !s.vault.verify(old.as_str()) {
                     (false, "pw_wrong_current")
-                } else if r.new.chars().count() < 8 {
+                } else if new.as_str().chars().count() < 8 {
                     (false, "new_pw_too_short")
                 } else {
                     // Transactional (`rotate_key`): the new vault must be on disk (tmp + fsync +
                     // rename) before it replaces the in-memory key or the UI reports success.
                     s.snapshot();
                     s.data.settings = Some(self.cfg.clone());
-                    match s.vault.rotate_key(&r.new, &s.data) {
+                    match s.vault.rotate_key(new.as_str(), &s.data) {
                         Ok(()) => {
                             s.dirty = false;
                             (true, "pw_changed")
@@ -2410,34 +2410,40 @@ impl<B: WebViewBackend> App<B> {
                         }
                     }
                 };
-                r.old.zeroize();
-                r.new.zeroize();
                 if let Some(p) = s.panel {
                     self.backend.eval(p, &format!("pwResult({ok},{})", js(&s.tr(msg, &[]))));
                 }
             }
-            "site-info" => {
+            AppCommand::OpenSiteInfo { x } => {
                 // A click on the lock first blurs (closes) an open popover: treat as toggle.
                 if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
-                s.site_x = arg.parse().unwrap_or(150.0);
+                s.site_x = x;
                 s.shield_open = false;
                 self.request_site_cookies(false);
             }
             // Shield popover, per site (vault): gamepad setting reversed / WebGL off. The page shim
             // carries these lists, so the tab is rebuilt (reloaded) at once.
-            "site-gamepad" | "site-webgl" => {
-                let Some(host) = site_key(arg) else { return };
-                let list = if name == "site-gamepad" { &mut self.cfg.gamepad_sites } else { &mut self.cfg.webgl_off };
-                if !toggle_site(list, host) {
+            AppCommand::ToggleSiteGamepad { host } => {
+                let Some(host) = site_key(&host) else { return };
+                if !toggle_site(&mut self.cfg.gamepad_sites, host) {
                     return s.note(&self.backend, "allowlist_full", &[]);
                 }
                 s.dirty = true;
                 self.persist(SaveFollowUp::Nothing);
                 self.shim_changed(true);
             }
-            "pip" => {
+            AppCommand::ToggleSiteWebgl { host } => {
+                let Some(host) = site_key(&host) else { return };
+                if !toggle_site(&mut self.cfg.webgl_off, host) {
+                    return s.note(&self.backend, "allowlist_full", &[]);
+                }
+                s.dirty = true;
+                self.persist(SaveFollowUp::Nothing);
+                self.shim_changed(true);
+            }
+            AppCommand::TogglePip => {
                 let Some(v) = s.view() else { return };
                 let p = self.proxy.clone();
                 self.backend.eval_isolated(
@@ -2449,11 +2455,11 @@ impl<B: WebViewBackend> App<B> {
                 );
             }
             // Right click on "+": container picker (same toggle rule as site-info).
-            "container-menu" => {
+            AppCommand::OpenContainerMenu { x } => {
                 if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
-                s.site_x = arg.parse().unwrap_or(0.0);
+                s.site_x = x;
                 let h = if s.site_h > 0.0 { s.site_h } else { 240.0 };
                 let rect = site_rect(self.backend.window(), s.site_x, h);
                 s.shield_open = false;
@@ -2462,29 +2468,24 @@ impl<B: WebViewBackend> App<B> {
                     s.site = view;
                 }
             }
-            "new-tab-container" => {
-                let Some(c) = Container::parse(arg) else { return };
-                s.close_site(&mut self.backend);
-                self.open_tab_in(self.cfg.homepage.clone(), c);
-            }
             // Gamepad chip: what the page asked for and what it got (same toggle rule as site-info).
-            "gamepad-open" => {
+            AppCommand::OpenGamepadPopover { x } => {
                 if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
-                s.site_x = arg.parse().unwrap_or(0.0);
+                s.site_x = x;
                 self.gamepad_popover();
             }
-            "gamepad-diag" => {
+            AppCommand::OpenGamepadDiagnostics => {
                 s.close_site(&mut self.backend);
                 self.open_tab(GAMEPAD_URL.into());
             }
             // Shield popover: blocked counts and the per-site switch (same toggle rule as site-info).
-            "shield-open" => {
+            AppCommand::OpenShieldPopover { x } => {
                 if s.close_site(&mut self.backend) || s.site_closed.elapsed() < Duration::from_millis(300) {
                     return;
                 }
-                s.site_x = arg.parse().unwrap_or(0.0);
+                s.site_x = x;
                 let data = s.shield_data(&self.backend, &self.cfg).to_string().replace("</", "<\\/");
                 let html = include_str!("shield.html").replace("/*DATA*/", &data);
                 let h = if s.site_h > 0.0 { s.site_h } else { 300.0 };
@@ -2495,15 +2496,15 @@ impl<B: WebViewBackend> App<B> {
                     s.shield_open = true;
                 }
             }
-            "get-adblock-stats" => s.push_shield(&self.backend, &self.cfg),
-            "site-clear" => self.request_site_cookies(true),
-            "get-vault-sessions" => self.request_sessions(None),
-            "get-default-browser-status" => default_browser::query(self.proxy.clone(), false),
-            "set-as-default-browser" => default_browser::query(self.proxy.clone(), true),
+            AppCommand::GetAdblockStats => s.push_shield(&self.backend, &self.cfg),
+            AppCommand::ClearSiteCookies => self.request_site_cookies(true),
+            AppCommand::GetVaultSessions => self.request_sessions(None),
+            AppCommand::GetDefaultBrowserStatus => default_browser::query(self.proxy.clone(), false),
+            AppCommand::SetAsDefaultBrowser => default_browser::query(self.proxy.clone(), true),
             // UI language: vault setting + plain copy for the lock screen, then every open UI
             // view re-renders its text without reloading.
-            "set-language" => {
-                if !self.cfg.set("language", arg) {
+            AppCommand::SetLanguage { code } => {
+                if !self.cfg.set("language", &code) {
                     return;
                 }
                 settings::store_language(&self.cfg.language);
@@ -2522,8 +2523,8 @@ impl<B: WebViewBackend> App<B> {
                 s.dirty = true;
                 self.persist(SaveFollowUp::Nothing);
             }
-            "delete-vault-session" => {
-                let site = arg.trim().to_ascii_lowercase();
+            AppCommand::RevokeVaultSession { site } => {
+                let site = site.trim().to_ascii_lowercase();
                 if !site.is_empty()
                     && site
                         .bytes()
@@ -2532,24 +2533,32 @@ impl<B: WebViewBackend> App<B> {
                     self.request_sessions(Some(site));
                 }
             }
-            "site-close" => {
+            AppCommand::ClosePopover => {
                 if s.close_site(&mut self.backend) {
                     s.site_closed = Instant::now();
                 }
             }
-            "site-size" => {
-                s.site_h = arg.parse::<f64>().unwrap_or(0.0).clamp(80.0, 640.0);
+            AppCommand::ResizePopover { height } => {
+                s.site_h = height.clamp(80.0, 640.0);
                 if let Some(v) = s.site {
                     self.backend.set_bounds(v, site_rect(self.backend.window(), s.site_x, s.site_h));
                 }
             }
-            "site-settings" => {
+            AppCommand::OpenSettingsFromPopover => {
                 s.close_site(&mut self.backend);
-                self.session_cmd("panel", "settings");
+                self.open_panel(PanelSection::Settings);
             }
-            "lock" => self.persist(SaveFollowUp::Lock),
-            "panic" => self.panic(),
-            _ => {}
+            AppCommand::LockVault => self.persist(SaveFollowUp::Lock),
+            AppCommand::PanicWipe => self.panic(),
+            // Global / lock commands are handled in `dispatch` above.
+            AppCommand::DragWindow
+            | AppCommand::MinimizeWindow
+            | AppCommand::ToggleMaximizeWindow
+            | AppCommand::ToggleFullscreen
+            | AppCommand::Quit
+            | AppCommand::UnlockVault { .. }
+            | AppCommand::CreateVault { .. }
+            | AppCommand::ResetVault => {}
         }
     }
 }
@@ -2735,13 +2744,6 @@ fn content_rect(window: &Window, top: f64) -> Rect {
 /// Links accepted from the system: longest URL and how many wait for the unlock.
 const MAX_EXTERNAL_URL: usize = 8192;
 const MAX_INCOMING: usize = 16;
-
-/// Panel sections the UI may request over IPC; anything else opens the settings.
-const VALID_SECTIONS: &[&str] = &["settings", "history", "bookmarks", "downloads", "logins", "about", "update"];
-
-fn panel_section(arg: &str) -> &'static str {
-    VALID_SECTIONS.iter().find(|s| **s == arg).copied().unwrap_or("settings")
-}
 
 /// Random per-session name for the gamepad shim's event: pages cannot subscribe to it.
 fn pad_event_name() -> String {

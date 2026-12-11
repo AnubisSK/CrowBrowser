@@ -155,9 +155,9 @@
 </head>
 <body>
   <div id="lights">
-    <span class="c" data-c="win-close"><svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6"/></svg></span>
-    <span class="m" data-c="win-min"><svg viewBox="0 0 10 10"><path d="M1.5 5h7"/></svg></span>
-    <span class="x" data-c="win-max"><svg viewBox="0 0 10 10"><path d="M5 1.5v7M1.5 5h7"/></svg></span>
+    <span class="c" data-c="quit"><svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6"/></svg></span>
+    <span class="m" data-c="minimize-window"><svg viewBox="0 0 10 10"><path d="M1.5 5h7"/></svg></span>
+    <span class="x" data-c="toggle-maximize-window"><svg viewBox="0 0 10 10"><path d="M5 1.5v7M1.5 5h7"/></svg></span>
   </div>
   <div id="tabrow" class="row">
     <div id="tabs"></div>
@@ -213,29 +213,39 @@
   <div id="toast"></div>
 <script>
   const $ = (id) => document.getElementById(id);
-  const send = (m) => window.ipc.postMessage(m);
+  const send = (cmd) => window.crowBridge.send(cmd);
   // Window drag: plain left press on the empty strip itself, never on controls; the default
   // (focus/selection) is suppressed so WebKit does not handle the same press too. A double click
   // keeps its own meaning instead of starting a second drag.
   const dragOn = (el, ok) => el.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || e.detail > 1 || !ok(e) || e.target.closest('button, input, .tab, .no-drag')) return;
     e.preventDefault();
-    send('drag');
+    send({ cmd: 'drag-window' });
   });
   const url = $('url'), fq = $('fq');
   let S = { tabs: [], active: 0 };
 
-  const click = { login: 'panel:logins', newtab: 'new-tab', back: 'back', forward: 'forward', home: 'home', star: 'bookmark',
-                  bms: 'panel:bookmarks', hist: 'panel:history', dl: 'panel:downloads',
-                  settings: 'panel:settings', fclose: 'find-close' };
+  const click = {
+    login: { cmd: 'toggle-panel', section: 'logins' },
+    newtab: { cmd: 'new-tab' },
+    back: { cmd: 'back' },
+    forward: { cmd: 'forward' },
+    home: { cmd: 'go-home' },
+    star: { cmd: 'toggle-bookmark' },
+    bms: { cmd: 'toggle-panel', section: 'bookmarks' },
+    hist: { cmd: 'toggle-panel', section: 'history' },
+    dl: { cmd: 'toggle-panel', section: 'downloads' },
+    settings: { cmd: 'toggle-panel', section: 'settings' },
+    fclose: { cmd: 'close-find' },
+  };
   for (const [id, cmd] of Object.entries(click)) $(id).onclick = () => send(cmd);
-  $('reload').onclick = () => send(S.loading ? 'stop' : 'reload');
+  $('reload').onclick = () => send({ cmd: S.loading ? 'stop-loading' : 'reload' });
   // Shield: click = stats popover (per-site switch inside), ⌥/Alt+click = global switch.
-  $('pad').onclick = () => send('gamepad-open:' + Math.round($('pad').getBoundingClientRect().left));
-  $('pip').onclick = () => send('pip');
+  $('pad').onclick = () => send({ cmd: 'open-gamepad-popover', x: Math.round($('pad').getBoundingClientRect().left) });
+  $('pip').onclick = () => send({ cmd: 'toggle-pip' });
   // "+" right click: open the new tab in a container.
-  $('newtab').oncontextmenu = (e) => { e.preventDefault(); send('container-menu:' + Math.round($('newtab').getBoundingClientRect().left)); };
-  $('shield').onclick = (e) => send(e.altKey ? 'toggle-adblock' : 'shield-open:' + Math.round($('shield').getBoundingClientRect().left));
+  $('newtab').oncontextmenu = (e) => { e.preventDefault(); send({ cmd: 'open-container-menu', x: Math.round($('newtab').getBoundingClientRect().left) }); };
+  $('shield').onclick = (e) => send(e.altKey ? { cmd: 'toggle-adblock-global' } : { cmd: 'open-shield-popover', x: Math.round($('shield').getBoundingClientRect().left) });
   // Blocked loads on the current page (badge); pushed by the backend as they happen.
   function setBlocked(n) {
     const b = $('shieldn');
@@ -245,24 +255,24 @@
   $('fnext').onclick = () => findStep(false);
   $('fprev').onclick = () => findStep(true);
   // Lock / "not secure" badge opens the site-info popover under it.
-  $('sec').onclick = () => send('site-info:' + Math.round($('sec').getBoundingClientRect().left));
-  $('askyes').onclick = () => S.ask && send('dl-allow:' + S.ask.id);
-  $('askno').onclick = () => S.ask && send('dl-deny:' + S.ask.id);
-  $('updnotes').onclick = () => send('update-show');
-  $('updlater').onclick = () => send('update-dismiss');
-  $('updget').onclick = () => send('update-get');
+  $('sec').onclick = () => send({ cmd: 'open-site-info', x: Math.round($('sec').getBoundingClientRect().left) });
+  $('askyes').onclick = () => S.ask && send({ cmd: 'download-decision', id: S.ask.id, allow: true });
+  $('askno').onclick = () => S.ask && send({ cmd: 'download-decision', id: S.ask.id, allow: false });
+  $('updnotes').onclick = () => send({ cmd: 'show-update-panel' });
+  $('updlater').onclick = () => send({ cmd: 'dismiss-update-bar' });
+  $('updget').onclick = () => send({ cmd: 'download-update' });
 
   url.onkeydown = (e) => {
-    if (e.key === 'Enter') { send('go:' + url.value); url.blur(); }
+    if (e.key === 'Enter') { send({ cmd: 'navigate-input', input: url.value }); url.blur(); }
     if (e.key === 'Escape') { url.value = S.url || ''; url.blur(); }
   };
   url.onfocus = () => setTimeout(() => url.select(), 0);
 
   dragOn($('tabrow'), (e) => e.target.id === 'tabrow' || e.target.id === 'tabs');
-  document.querySelectorAll('#lights span').forEach(l => l.onclick = () => send(l.dataset.c));
+  document.querySelectorAll('#lights span').forEach(l => l.onclick = () => send({ cmd: l.dataset.c }));
   dragOn($('lights'), (e) => e.target.id === 'lights');
   function setFocus(on) { document.body.classList.toggle('blurred', !on); }
-  $('tabrow').ondblclick = (e) => { if (e.target.id === 'tabrow' || e.target.id === 'tabs') send('new-tab'); };
+  $('tabrow').ondblclick = (e) => { if (e.target.id === 'tabrow' || e.target.id === 'tabs') send({ cmd: 'new-tab' }); };
 
   // Tab reordering: drag past the threshold, reorder the DOM live, commit the index on release.
   let drag = null, pendingState = null;
@@ -273,7 +283,7 @@
     const el = tabEl(d.id);
     if (d.on && el) {
       el.classList.remove('dragging');
-      send('move-tab:' + d.id + ':' + [...$('tabs').children].indexOf(el));
+      send({ cmd: 'move-tab', id: d.id, to: [...$('tabs').children].indexOf(el) });
     }
     if (pendingState) { const st = pendingState; pendingState = null; render(st); }
   }
@@ -306,13 +316,13 @@
       const dot = document.createElement('span'); dot.className = 'dot';
       const title = document.createElement('span'); title.className = 't'; title.textContent = tab.title || t('new_tab');
       const x = document.createElement('span'); x.className = 'x'; x.textContent = '×'; x.title = t('close_tab');
-      x.onclick = (e) => { e.stopPropagation(); send('close-tab:' + tab.id); };
+      x.onclick = (e) => { e.stopPropagation(); send({ cmd: 'close-tab', id: tab.id }); };
       el.onmousedown = (e) => {
         if (e.button !== 0 || e.target === x) return;
         drag = { id: tab.id, x: e.clientX, on: false };
-        send('select:' + tab.id);
+        send({ cmd: 'select-tab', id: tab.id });
       };
-      el.onauxclick = (e) => { if (e.button === 1) send('close-tab:' + tab.id); };
+      el.onauxclick = (e) => { if (e.button === 1) send({ cmd: 'close-tab', id: tab.id }); };
       if (tab.icon && tab.icon.startsWith('data:image/png;base64,')) {
         const fav = document.createElement('img'); fav.className = 'fav'; fav.src = tab.icon; fav.draggable = false; fav.alt = '';
         el.append(fav);
@@ -385,7 +395,7 @@
   }
 
   // Find in page
-  const findSend = (dir) => send('find:' + JSON.stringify({ q: fq.value, dir }));
+  const findSend = (dir) => send({ cmd: 'find-query', q: fq.value, dir });
   function findStep(back) { findSend(back ? 'prev' : 'next'); }
   function openFind() { document.body.classList.add('finding'); fq.focus(); fq.select(); if (fq.value) findSend('new'); }
   function closeFind() { document.body.classList.remove('finding'); $('fcount').textContent = ''; }
@@ -395,7 +405,7 @@
   fq.oninput = () => findSend('new');
   fq.onkeydown = (e) => {
     if (e.key === 'Enter') findStep(e.shiftKey);
-    if (e.key === 'Escape') send('find-close');
+    if (e.key === 'Escape') send({ cmd: 'close-find' });
   };
 </script>
 </body>

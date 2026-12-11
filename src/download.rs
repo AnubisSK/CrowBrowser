@@ -2,7 +2,10 @@
 //! extensions), executable types are flagged in the prompt, and on macOS the finished file gets
 //! the quarantine attribute so Gatekeeper inspects it when it is opened.
 
+use crate::protocol::TabId;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 /// Types that run code when opened (Windows, macOS, Linux, scripts, installers).
 const EXECUTABLE: &[&str] = &[
@@ -96,6 +99,68 @@ pub fn quarantine(path: &Path) {
 /// Linux has no quarantine attribute; downloads are written without the executable bit.
 #[cfg(target_os = "linux")]
 pub fn quarantine(_path: &Path) {}
+
+
+/// Pending download confirmation waiting for the user's answer in the toolbar bar.
+pub struct DownloadAsk {
+    pub id: u32,
+    pub key: u32,
+    pub tab: Option<TabId>,
+    pub url: String,
+    pub name: String,
+    /// Executable/script type: shown as a warning in the prompt.
+    pub risk: Option<String>,
+}
+
+/// Queue of pending download confirmations (FIFO). Keeps `app.rs` decoupled from prompt state.
+#[derive(Default)]
+pub struct DownloadQueue {
+    items: Vec<DownloadAsk>,
+}
+
+impl DownloadQueue {
+    /// Enqueues a sanitized download prompt. Returns `true` when the queue transitioned from empty
+    /// to non-empty (so the caller should resize the toolbar to show the prompt bar).
+    pub fn push(&mut self, id: u32, key: u32, tab: Option<TabId>, url: String, raw_name: &str) -> bool {
+        let name = sanitize(raw_name);
+        let risk = risk(&name);
+        self.items.push(DownloadAsk { id, key, tab, url, name, risk });
+        self.items.len() == 1
+    }
+
+    pub fn take(&mut self, id: u32) -> Option<DownloadAsk> {
+        let i = self.items.iter().position(|a| a.id == id)?;
+        Some(self.items.remove(i))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn first_json(&self) -> Option<Value> {
+        self.items.first().map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "url": a.url,
+                "more": self.items.len() - 1,
+                "risk": a.risk,
+            })
+        })
+    }
+
+    /// Drains all pending prompts, invoking `cancel(key, url)` for each and zeroizing strings.
+    pub fn cancel_all(&mut self, mut cancel: impl FnMut(u32, &str)) {
+        for mut a in self.items.drain(..) {
+            cancel(a.key, &a.url);
+            a.url.zeroize();
+            a.name.zeroize();
+            if let Some(r) = &mut a.risk {
+                r.zeroize();
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

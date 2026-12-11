@@ -1092,7 +1092,7 @@ impl WebViewBackend for MacOsBackend {
         let p = self.shared.proxy.clone();
         let origin = spec.origin;
         let route = origin.route().expect("UI origin must have a crow://ui route");
-        let expected_url = format!("crow://ui/{route}");
+        let expected_url = origin.url().expect("UI origin must have a crow://ui URL");
         let expected_nav = expected_url.clone();
         let doc = Arc::new(prepare_ui_html(&spec.html, "macos", false).into_bytes());
         let b = ui_builder()

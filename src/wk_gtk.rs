@@ -264,7 +264,7 @@ fn ensure_ui_scheme(ctx: &WebContext) {
             let resp = URISchemeResponse::new(&stream, len);
             resp.set_status(200, Some("OK"));
             resp.set_content_type("text/html; charset=utf-8");
-            let headers = soup3::MessageHeaders::new(soup3::MessageHeadersType::Response);
+            let headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
             headers.append("Content-Type", "text/html; charset=utf-8");
             headers.append("Content-Security-Policy", UI_CSP_HEADER);
             headers.append("X-Content-Type-Options", "nosniff");
@@ -1324,7 +1324,7 @@ impl WebViewBackend for LinuxGtkBackend {
         let p = self.shared.proxy.clone();
         let origin = spec.origin;
         let route = origin.route().expect("UI origin must have a crow://ui route");
-        let expected_url = format!("crow://ui/{route}");
+        let expected_url = origin.url().expect("UI origin must have a crow://ui URL");
         let expected_nav = expected_url.clone();
         let doc = prepare_ui_html(&spec.html, "linux", native_decorations()).into_bytes();
         UI_DOCS.with(|d| d.borrow_mut().insert(route, doc));

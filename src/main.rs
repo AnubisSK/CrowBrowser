@@ -20,6 +20,7 @@ mod gamepad;
 mod pages;
 mod protocol;
 mod settings;
+mod state;
 mod update;
 mod vault;
 #[cfg_attr(target_os = "linux", path = "wk_gtk.rs")]

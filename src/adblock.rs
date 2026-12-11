@@ -6,7 +6,7 @@
 //! because WebKit allows at most 150 000 rules per list (see `Group`, `pack`).
 //! Parsing runs only when an input changes (input hash); otherwise WebKit's compiled copy is reused.
 
-use crate::{settings::data_dir, update};
+use crate::{protocol::AppEvent, settings::{Settings, data_dir}, update};
 use adblock::{
     content_blocking::{CbAction, CbRule, CbTrigger, CbType},
     lists::{FilterFormat, FilterSet, ParseOptions},
@@ -14,6 +14,7 @@ use adblock::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tao::event_loop::EventLoopProxy;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -429,4 +430,88 @@ pub fn fetch(s: &Source) -> Result<(), &'static str> {
         return Err("fetch_failed");
     }
     fs::rename(&part, path(s.file)).map_err(|_| "save_failed")
+}
+
+/// Whether content blocking should be active for `host` under `cfg`.
+pub fn blocks_host(cfg: &Settings, host: &str) -> bool {
+    cfg.adblock && !cfg.allowed(host)
+}
+
+/// Off the main thread: downloads `fetch`, then for each content-blocker list either reuses
+/// WebKit's compiled copy (inputs unchanged) or converts the filter lists again.
+pub fn refresh_rules(
+    proxy: EventLoopProxy<AppEvent>,
+    fetch: Vec<&'static Source>,
+    manual: bool,
+) {
+    std::thread::spawn(move || {
+        let send = |e| {
+            let _ = proxy.send_event(e);
+        };
+        let errors: Vec<_> = fetch
+            .iter()
+            .filter_map(|s| self::fetch(s).err().map(|k| (k, s.name)))
+            .collect();
+        if manual && !fetch.is_empty() {
+            send(AppEvent::RulesNote(errors));
+        }
+        for id in LEGACY {
+            send(AppEvent::RulesOff(id));
+        }
+        for g in GROUPS {
+            let Some(hash) = input_hash(g) else {
+                g.parts.iter().for_each(|p| send(AppEvent::RulesOff(p)));
+                continue;
+            };
+            if let Some(n) = compiled_parts(g, &hash) {
+                for (i, id) in g.parts.iter().enumerate() {
+                    send(if i < n {
+                        AppEvent::RulesCached {
+                            id,
+                            hash: hash.clone(),
+                        }
+                    } else {
+                        AppEvent::RulesOff(id)
+                    });
+                }
+            } else if let Some(jsons) = build(g) {
+                let parts = jsons.len();
+                let mut jsons = jsons.into_iter();
+                for id in g.parts {
+                    send(match jsons.next() {
+                        Some(json) => AppEvent::RulesBuilt {
+                            id,
+                            hash: hash.clone(),
+                            json,
+                            parts,
+                        },
+                        None => AppEvent::RulesOff(id),
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Rebuilds a single content-blocker list part off the main thread after WebKit evicted its cache.
+pub fn rebuild_part_async(proxy: EventLoopProxy<AppEvent>, id: &'static str, hash: String) {
+    std::thread::spawn(move || {
+        let Some((g, i)) = group_of(id) else {
+            return;
+        };
+        let Some(jsons) = build(g) else {
+            return;
+        };
+        let parts = jsons.len();
+        let ev = match jsons.into_iter().nth(i) {
+            Some(json) => AppEvent::RulesBuilt {
+                id,
+                hash,
+                json,
+                parts,
+            },
+            None => AppEvent::RulesOff(id),
+        };
+        let _ = proxy.send_event(ev);
+    });
 }

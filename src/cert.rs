@@ -128,3 +128,8 @@ pub fn summarize(der: &[u8]) -> Option<CertSummary> {
         sha256,
     })
 }
+
+/// Summarizes an entire DER certificate chain (leaf first, skipping malformed entries).
+pub fn summarize_chain(chain: &[Vec<u8>]) -> Vec<CertSummary> {
+    chain.iter().filter_map(|der| summarize(der)).collect()
+}
